@@ -60,7 +60,7 @@ async function end(tree, { grace = GRACE, heard = false, told, program = false, 
   const running = roots.filter((root) => !root.ended);
   // One of ours was ended by the signal, and we have told nobody: it went to the whole group (`timeout`, a
   // service manager), and so everybody has heard it. It is ending them in this moment, so wait for a while.
-  for (let look = 0; look < 8 && program && !heard; look++) {
+  for (let tries = 0; tries < 8 && program && !heard; tries++) {
     await sleep(10);
     if (running.some(({ pid, group }) => !group && endedBySignal(pid))) heard = 'SIGTERM';
   }
@@ -75,7 +75,7 @@ async function end(tree, { grace = GRACE, heard = false, told, program = false, 
     told.add(who);
   };
   // The tree is read before anybody is told, while the parents that lead to it are there.
-  tree.update(table);
+  table = await look(tree, table);
   const original = new Set(tree.pids);
   const ours = table.get(process.pid)?.group;
   const heardIt = (pid) => Boolean(heard) && table.get(pid).group === ours;
@@ -97,16 +97,29 @@ async function end(tree, { grace = GRACE, heard = false, told, program = false, 
     await sleep(LOOK);
     const next = await nextTable();
     if (next === null) continue; // Not known is not ended
-    table = next;
-    tree.update(table);
+    table = await look(tree, next);
   }
   return undefined;
 }
 
+/**
+ * Brings the tree up to `table`. A table is read one process after the other: one that ends in this moment, and
+ * the one it has just started, can both be missing. So nobody there is believed only when seen twice.
+ */
+async function look(tree, table) {
+  tree.update(table);
+  if (tree.pids.length > 0) return table;
+  const next = await nextTable() ?? table;
+  tree.update(next);
+  return next;
+}
+
 /** Kills what is there, and looks again for what was started meanwhile, until nothing is there. */
 async function kill(tree) {
-  for (let look = 0; look < 50; look++) {
-    if (!killWhatIsThere(tree, await nextTable())) return;
+  for (let looks = 0, empty = 0; looks < 50 && empty < 2; looks++) {
+    const table = await nextTable();
+    empty = killWhatIsThere(tree, table) ? 0 : empty + 1;
+    if (!table) return;
     await sleep(5);
   }
 }
@@ -141,8 +154,8 @@ export function killNow(more) {
     for (const { roots } of trees) for (const { pid, ended } of roots) if (!ended) endOnWindowsNow(pid);
     return;
   }
-  for (let look = 0, left = trees; look < 3 && left.length > 0; look++) {
+  for (let looks = 0; looks < 3 && trees.length > 0; looks++) {
     const table = readTable();
-    left = left.filter((tree) => killWhatIsThere(tree, table));
+    for (const tree of trees) killWhatIsThere(tree, table);
   }
 }
