@@ -37,7 +37,7 @@ function* steps(tree, { grace = GRACE, heard = false, told, signalled = false, e
   const over = () => hurry.now === true || Date.now() - began >= grace;
   // One of ours was ended by the signal, and we have told nobody: it went to the whole group (`timeout`, a
   // service manager), and so everybody has heard it. It is ending them in this moment, so wait for a while.
-  for (let tries = 0; tries < 8 && signalled && !heard; tries++) {
+  for (let tries = 0; tries < 8 && signalled && !heard && running.length > 0; tries++) {
     yield 10;
     if (running.some(({ pid, group }) => !group && endedBySignal(pid))) heard = 'SIGTERM';
   }

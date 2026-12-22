@@ -25,6 +25,7 @@ export class Tree {
   #groups;
   #allGroups;
   #whole;
+  #own;
 
   /**
    * - `roots`: the commands, { pid, started, group }; they may have ended.
@@ -32,13 +33,15 @@ export class Tree {
    * - `mark`: what everything from these commands has in its environment.
    * - `allGroups`: every group that this program ever made for a command.
    * - `whole`: it is the tree of the program itself, which is ending.
+   * - `own`: with `whole`, false leaves out what the program started itself.
    */
-  constructor({ roots, starts = [], mark = null, allGroups = new Set(), whole = false }) {
+  constructor({ roots, starts = [], mark = null, allGroups = new Set(), whole = false, own = whole }) {
     this.roots = roots;
     this.#mark = mark;
     this.#groups = new Set(roots.filter((root) => root.group).map((root) => root.pid));
     this.#allGroups = allGroups;
     this.#whole = whole;
+    this.#own = own;
     for (const started of [...starts, ...roots.map((root) => root.started)]) if (started) this.#starts.add(started);
     this.#kept = new Set(this.#starts);
   }
@@ -77,7 +80,7 @@ export class Tree {
         if (lost && one.parent === 1 && one.group === ours && Number(one.started) > first && hides(pid)) take(pid);
       }
     }
-    if (this.#whole) {
+    if (this.#own) {
       const me = table.get(process.pid);
       for (const [pid, one] of others) if (near(one) && (one.parent === process.pid || (one.origin !== null && one.origin === me?.started))) take(pid);
     }

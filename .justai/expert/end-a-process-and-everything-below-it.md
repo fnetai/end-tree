@@ -90,6 +90,8 @@ steps above and then itself, by the same signal: whoever started it sees 130 or 
   commands started, and what it started itself, ends with it by the same steps. It keeps its exit code. When nothing is left
   to do it waits, so a timer that was `unref`ed can still fire meanwhile; at `process.exit` it blocks. What detached
   itself lives on.
+- While something that a command left behind is still there, signals are listened to, also when no command runs.
+- What a command of a worker thread left behind ends with the worker, or at `process.exit` of it, not at a signal to the program.
 - The closed terminal (SIGHUP) is an end as well, unless the program was started with `nohup` or listens to SIGHUP itself.
 
 Start the child with `childEnv()`: without its mark, what a shell left in the background cannot be

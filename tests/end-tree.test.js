@@ -264,6 +264,13 @@ posix('the program is the root: what its commands started ends with it, however 
     }
   }, 30_000);
 
+  test('and when that has ended by itself, or is not from a command, the program is an ordinary one again', async () => {
+    const listening = `process.stderr.write(process.listenerCount('SIGTERM') + ' ');`;
+    const { err } = await ends(`follow(sh('sleep 1.2 & true'), {}); await sleep(600); ${listening} await sleep(2800); ${listening}
+      const own = spawn('/bin/sleep', ['20'], { stdio: 'ignore' }); follow(sh('true'), {}); await sleep(500); ${listening} own.kill();`, []);
+    expect(err.trim()).toBe('1 0 0');
+  }, 30_000);
+
   test('at its natural end a signal is heard, and a second Ctrl+C is now', async () => {
     const [told, twice] = [program('ignores'), program('ignores')];
     const script = (one) => `follow(sh(${q(`${one.command} & true`)}), {}); setTimeout(() => {}, 700);`;

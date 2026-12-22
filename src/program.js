@@ -115,12 +115,13 @@ const hasEnded = (child) => (child.exitCode ?? child.signalCode ?? null) !== nul
 
 /** What a tree has to know about a command. */
 const rootOf = (child, group = false) => ({ pid: child.pid, started: hasEnded(child) ? null : startOf(child.pid), group, get ended() { return hasEnded(child); } });
-const treeOf = (children, { starts: before = [], mark: one = null, others = [], whole = false } = {}) => new Tree({
+const treeOf = (children, { starts: before = [], mark: one = null, others = [], whole = false, own = whole } = {}) => new Tree({
   roots: [...children.map((child) => running.get(child)?.root ?? rootOf(child)), ...others],
   starts: [...before, ...children.flatMap((child) => [...(running.get(child)?.seen?.starts ?? [])])],
   mark: one,
   allGroups: shared.groups,
   whole,
+  own,
 });
 const graceOf = (children) => (children.length > 0 ? Math.max(...children.map((child) => running.get(child).grace)) : lastGrace);
 const blind = (children) => () => children.forEach((child) => running.get(child)?.blind?.());
@@ -241,6 +242,7 @@ const errorListeners = Object.fromEntries(ERRORS.map((kind) => [kind, (error) =>
 for (const one of Object.values({ ...listeners, ...errorListeners })) shared.listeners.add(one);
 let listening = false;
 let notYet = null;
+const AGAIN = 2000; // how often it is asked whether what a command left behind is still there
 
 /** Who was started with `nohup` is not to hear that the terminal is gone; and to listen would undo it. */
 const heardHere = () => Object.keys(SIGNALS).filter((name) => name !== 'SIGHUP' || ignores(process.pid, 1) === false);
@@ -257,15 +259,20 @@ function listenNoMore({ at } = {}) {
   clearTimeout(notYet);
   const stop = () => {
     if (running.size > 0 || endings.size > 0 || first !== null || !listening) return;
-    if (!nobodyIsLeft()) return; // Asked again when the next command is done
+    if (!nobodyIsLeft({ own: false })) {
+      stopIn(AGAIN);
+      return;
+    }
     listening = false;
     for (const name of Object.keys(SIGNALS)) process.off(name, listeners[name]);
   };
+  const stopIn = (ms) => {
+    notYet = setTimeout(stop, ms);
+    notYet.unref?.();
+  };
   if (at === 'once') return stop();
   // A moment later: at Ctrl+C the command may have ended before we hear it, and left something behind.
-  notYet = setTimeout(stop, 150);
-  notYet.unref?.();
-  return undefined;
+  return stopIn(150);
 }
 
 /**
@@ -333,9 +340,9 @@ function onNothingLeft() {
   });
 }
 
-/** Most runs leave nothing behind, and are not to pay for it. */
-function nobodyIsLeft() {
-  const tree = wholeTree();
+/** Most runs leave nothing behind, and are not to pay for it. `own`: does what the program started itself count, too? */
+function nobodyIsLeft({ own = isProgram() } = {}) {
+  const tree = wholeTree([], own);
   for (let looks = 0; looks < 2; looks++) {
     const table = readTable();
     if (!table) return running.size === 0;
@@ -345,7 +352,7 @@ function nobodyIsLeft() {
   return true;
 }
 
-const wholeTree = (others = []) => treeOf([...running.keys()], { starts: shared.starts, mark: mark(), others, whole: isProgram() });
+const wholeTree = (others = [], own = isProgram()) => treeOf([...running.keys()], { starts: shared.starts, mark: mark(), others, whole: isProgram(), own });
 
 /** `process.exit`: nothing can be waited for by a promise, so the program blocks until it is done. */
 function onExit() {
