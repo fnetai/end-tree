@@ -281,6 +281,20 @@ posix('the program is the root: what its commands started ends with it, however 
     await new Promise((resolve) => child.once('exit', resolve));
   }, 30_000);
 
+  test('a program that starts something in its own `beforeExit` has it done, also more than once', async () => {
+    const back = program(600);
+    const { by, err, left } = await ends(`let n = 0; process.on('beforeExit', () => { if (n++ >= 3) return; const run = new Run(); (async () => { if (run.isHeld) await run.mayGoOn();
+        const child = sh('sleep 0.3; exit 5'); follow(child, { ours: true }); child.on('exit', async (code) => { await run.mayGoOn({ code }); console.error(n + ':' + code); }); })(); });
+      follow(sh(${q(`${back.command} & true`)}), {}); await sleep(700);`, [back]);
+    expect({ by, err, left, heard: back.heard() }).toEqual({ by: 0, err: '1:5\n2:5\n3:5', left: 0, heard: ['TERM', 'tidy'] });
+  }, 30_000);
+
+  test('SIGHUP to a program that listens to it is not an end', async () => {
+    const one = program(100);
+    const { by, err } = await ends(`process.on('SIGHUP', () => console.error('reload')); follow(sh(${q(inAShell(one.command))}), {}); await sleep(1500); there(${q(one.said)}); process.exit(0);`, [one], (child) => child.kill('SIGHUP'));
+    expect({ by, err }).toEqual({ by: 0, err: 'reload\nthere' });
+  }, 30_000);
+
   test('a run that leaves nothing behind does not pay for it', async () => {
     const { by, err } = await ends(`const from = performance.now(); process.on('exit', () => console.error(Math.round(performance.now() - from) < 120)); follow(sh('true'), {});`, []);
     expect({ by, err }).toEqual({ by: 0, err: 'true' });

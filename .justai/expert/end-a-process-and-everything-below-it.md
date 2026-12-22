@@ -87,8 +87,10 @@ steps above and then itself, by the same signal: whoever started it sees 130 or 
 - A second Ctrl+C, half a second later or more, kills at once. A faster one is still the first.
 - If your program listens to the signal itself, it decides whether it ends. The children end.
 - The program is the root: when it ends in another way (`process.exit`, an error, nothing left to do), all that its
-  commands started, and what it started itself, ends with it by the same steps. It blocks until that is done, and
-  keeps its exit code. What detached itself lives on.
+  commands started, and what it started itself, ends with it by the same steps. It keeps its exit code. When nothing is left
+  to do it waits, so a timer that was `unref`ed can still fire meanwhile; at `process.exit` it blocks. What detached
+  itself lives on.
+- The closed terminal (SIGHUP) is an end as well, unless the program was started with `nohup` or listens to SIGHUP itself.
 
 Start the child with `childEnv()`: without its mark, what a shell left in the background cannot be
 found (`how-does-flownet-know-which-processes-are-its-own.md`).

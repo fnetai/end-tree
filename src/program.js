@@ -162,7 +162,7 @@ function begin(name, { heard = false, signalled = name in SIGNALS, leaves, end }
   last = name;
   since = Date.now();
   leaving = leaves;
-  ends += 1;
+  if (name !== 'end') ends += 1; // Its runs came to their own end
   hurry = { now: false };
   const silent = speak();
   const ended = endAll({ heard, signalled }).catch(() => {});
@@ -209,6 +209,8 @@ function onSignal(name) {
     pressed ||= now;
     return;
   }
+  // To a program that listens to it, it says something else, as a rule to read its settings again.
+  if (name === 'SIGHUP' && othersListen(name)) return;
   if (name === 'SIGINT') pressed = Date.now();
   begin(name, {
     // A command that the same signal has just ended: it went to the whole group, and everybody has heard it.
@@ -312,6 +314,7 @@ let done = false; // it has ended, and nothing was started since
 /** There is nothing left to do: the end can be waited for, and a signal is heard meanwhile. */
 function onNothingLeft() {
   if (first !== null || done) return;
+  if (running.size > 0) return; // Somebody has just started something: we are asked again when that is over
   if (nobodyIsLeft()) {
     done = true;
     return;
@@ -476,7 +479,7 @@ export class Run {
     if (bySignal && first === null) await new Promise((resolve) => setTimeout(resolve, 50));
     if (first !== null) {
       // Nothing starts any more in a program that is leaving, also not a run that begins only now.
-      if (leaving) await new Promise(() => {});
+      if (leaving && first !== 'end') await new Promise(() => {});
       await over;
     }
     if (this.isOver) throw this.#fail(`The run was ended by ${last}.`, SIGNALS[last] ?? 1);
