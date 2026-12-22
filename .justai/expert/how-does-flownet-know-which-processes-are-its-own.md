@@ -62,15 +62,17 @@ can be ended and what another left stays.
 
 - **Programs of others.** In a script everything is in one process group, and all of it loses its parent
   when the script ends. Rules by group and start time would take programs of others.
-- **What your program starts itself,** without `childEnv()`.
+- **What your program starts itself,** without `childEnv()`, while the program goes on. When the program ends, it
+  is the root of that as well.
 - **A service that detached on purpose.** The second and third way count only in the process group of the
   run and in groups made for its commands. A daemon that a command starts with a session of its own, and
   whose parent has ended, lives on.
 
 On macOS the second way needs the chain of who started whom, so while commands run their trees are looked at:
 20 milliseconds after one starts, and more and more seldom, down to once a second. One gap stays: a program of
-the system behind a shell that lived for a moment only, `(/bin/sleep 60 &)`. Nobody saw the shell, and the sleep
-hides its mark. A program that you installed shows it and is found.
+the system, `/bin/sleep 60 &`, whose shell ends in the very moment in which it starts it. The system forgets the
+origin then. When the program that ends leads its process group (typed in a terminal, run by a service) it is
+taken as well; inside a script it can be left.
 
 ## No `ps`
 

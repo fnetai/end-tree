@@ -60,6 +60,7 @@ function program(how) {
 function systemSleep() {
   const file = path.join(dir, `sleep-${++n}`);
   return {
+    said: file,
     command: `/bin/sleep 25 & echo $! > "${file}"`,
     pid: () => Number(fs.readFileSync(file, 'utf8')),
     async up() {
@@ -72,9 +73,11 @@ function systemSleep() {
 // `; true` keeps the shell and the program two processes, as dash (Debian, Ubuntu) always has them.
 const inAShell = (command) => `${command}; true`;
 const PRELUDE = `import { spawn } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import endTree, { Run, childEnv, endChildren, follow, marks, newMark } from ${JSON.stringify(END_TREE)};
 const sh = (command, { step, ...options } = {}) => spawn('/bin/sh', ['-c', command], { stdio: 'ignore', env: childEnv({}, step), ...options });
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const there = (file) => { try { process.kill(Number(readFileSync(file, 'utf8').split(' ')[0]), 0); console.error('there'); } catch { console.error('gone'); } };
 `;
 
 /** Runs a script, waits for its programs, does something to it, and says how it ended. */
@@ -164,16 +167,17 @@ posix('one step beside others', () => {
   test('what it left behind ends with it, and what another left does not', async () => {
     const [mine, other] = [program(200), program('ignores')];
     const { by, err } = await ends(steps(`${mine.command} & true`, `${other.command} & true`, `await sleep(1500);
-      await endChildren([one], { mark: a, silent: false, grace: 1500 }); release(); console.error('done'); process.exit(0);`), [mine, other]);
-    expect({ by, err, mine: alive(mine.pid()), other: alive(other.pid()), told: other.heard() }).toEqual({ by: 0, err: 'done', mine: false, other: true, told: [] });
+      await endChildren([one], { mark: a, silent: false, grace: 1500 }); release(); there(OTHER); process.exit(0);`.replace('OTHER', q(other.said))), [mine, other]);
+    // What the other step left lives on for the steps after it, and ends with the program.
+    expect({ by, err, mine: alive(mine.pid()), other: alive(other.pid()) }).toEqual({ by: 0, err: 'there', mine: false, other: false });
   }, 30_000);
 
   test("the system's own programs, too, and those of another step stay", async () => {
     // Detached: the script leads its group. That does not make everything in it ours.
     const [mine, below, other] = [systemSleep(), program(200), systemSleep()];
     const { err } = await ends(steps(`${mine.command}; (${inAShell(below.command)}) & true`, `${other.command}; true`, `await sleep(1500);
-      await endChildren([one], { mark: a, silent: false, grace: 1500 }); release(); console.error('done'); process.exit(0);`), [mine, below, other]);
-    expect({ err, mine: alive(mine.pid()), below: below.heard(), other: alive(other.pid()) }).toEqual({ err: 'done', mine: false, below: ['TERM', 'tidy'], other: true });
+      await endChildren([one], { mark: a, silent: false, grace: 1500 }); release(); there(OTHER); process.exit(0);`.replace('OTHER', q(other.said))), [mine, below, other]);
+    expect({ err, mine: alive(mine.pid()), below: below.heard(), other: alive(other.pid()) }).toEqual({ err: 'there', mine: false, below: ['TERM', 'tidy'], other: false });
   }, 30_000);
 });
 
@@ -206,29 +210,128 @@ posix("the system's own programs, which on macOS hide their environment", () => 
     }
   }, 40_000);
 
-  test('of others are left alone: of the script beside us, of the script that became us, and those that the program starts itself', async () => {
-    const [beside, before, own, held] = [systemSleep(), systemSleep(), systemSleep(), program(100)];
+  test('of others are left alone: of the script beside us, and of the script that became us', async () => {
+    const [beside, before, held] = [systemSleep(), systemSleep(), program(100)];
     const [file, number] = [path.join(dir, `beside-${++n}.mjs`), path.join(dir, `number-${n}`)];
-    fs.writeFileSync(file, `${PRELUDE}spawn('/bin/sh', ['-c', ${q(`${own.command}; true`)}], { stdio: 'ignore' });
-      ${leaves(inAShell(held.command))} (await import('node:fs')).writeFileSync(${q(number)}, String(process.pid));`);
+    fs.writeFileSync(file, `${PRELUDE}${leaves(inAShell(held.command))} (await import('node:fs')).writeFileSync(${q(number)}, String(process.pid));`);
     const script = spawn('/bin/sh', ['-c', `(${before.command}); /bin/sh -c '${beside.command.replaceAll('"', '')}'; sleep 0.3; exec "${process.execPath}" "${file}"`], { stdio: 'ignore', detached: true });
     const over = new Promise((resolve) => script.once('exit', resolve));
-    for (const one of [beside, before, own, held]) await one.up();
+    for (const one of [beside, before, held]) await one.up();
     process.kill(Number(fs.readFileSync(number, 'utf8')), 'SIGTERM');
     await over;
-    expect({ held: alive(held.pid()), others: [beside, before, own].map((one) => alive(one.pid())) }).toEqual({ held: false, others: [true, true, true] });
+    expect({ held: alive(held.pid()), others: [beside, before].map((one) => alive(one.pid())) }).toEqual({ held: false, others: [true, true] });
   }, 30_000);
 });
 
 posix('a program that leaves by process.exit', () => {
-  test('kills what runs, what is still ending, and what a held step left behind', async () => {
+  test('ends what runs, what is still ending, and what a held step left behind', async () => {
     const [runs, ending, behind] = [program('ignores'), program('ignores'), program('ignores')];
     const { by, left, ms } = await ends(`const [one, two] = [sh(${q(inAShell(runs.command))}), sh(${q(inAShell(ending.command))})];
       const step = newMark(); follow(sh(${q(`${behind.command} & true`)}, { step }), { ours: true, hold: true, mark: step });
       follow(one, { ours: true });
       await sleep(1200); endTree(two); await sleep(500); process.exit(3);`, [runs, ending, behind]);
     expect({ by, left }).toEqual({ by: 3, left: 0 });
-    expect(ms).toBeLessThan(4000);
+    expect(ms).toBeLessThan(8000);
+  }, 30_000);
+});
+
+posix('the program is the root: what its commands started ends with it, however it ends', () => {
+  const ways = {
+    'there is nothing left to do': ['', 0],
+    'process.exit': ['process.exit(3);', 3],
+    'an error that nobody caught': ["throw new Error('x');", 1],
+  };
+  for (const [way, [last, code]] of Object.entries(ways)) {
+    test(`${way}: in order, and with its own exit code`, async () => {
+      const [back, hidden] = [program(700), systemSleep()];
+      const { by, left } = await ends(`const child = sh(${q(`${back.command} & ${hidden.command}; true`)}); follow(child, {}); await sleep(1200); ${last}`, [back, hidden]);
+      expect({ by, left, heard: back.heard() }).toEqual({ by: code, left: 0, heard: ['TERM', 'tidy'] });
+    }, 30_000);
+  }
+
+  test('also what the program started itself', async () => {
+    const own = program(200);
+    const { by, left } = await ends(`follow(sh('true'), {}); spawn('/bin/sh', ['-c', ${q(`exec ${own.command}`)}], { stdio: 'ignore' }); await sleep(900); process.exit(2);`, [own]);
+    expect({ by, left, heard: own.heard() }).toEqual({ by: 2, left: 0, heard: ['TERM', 'tidy'] });
+  }, 30_000);
+
+  test('also by a signal while no command runs', async () => {
+    const ways = [['SIGTERM', (child) => child.kill('SIGTERM')], ['SIGINT', (child) => process.kill(-child.pid, 'SIGINT')]]; // Ctrl+C goes to everybody
+    for (const [sig, tell] of ways) {
+      const back = program(200);
+      const { by, left, ms } = await ends(`follow(sh(${q(`${back.command} & true`)}), {}); await sleep(4000);`, [back], async (child) => { await Bun.sleep(600); tell(child); });
+      expect({ by, left, inTime: ms < 3000, tidy: back.heard().at(-1) }).toEqual({ by: sig, left: 0, inTime: true, tidy: 'tidy' });
+    }
+  }, 30_000);
+
+  test('and when that has ended by itself, or is not from a command, the program is an ordinary one again', async () => {
+    const listening = `process.stderr.write(process.listenerCount('SIGTERM') + ' ');`;
+    const { err } = await ends(`follow(sh('sleep 1.2 & true'), {}); await sleep(600); ${listening} await sleep(2800); ${listening}
+      const own = spawn('/bin/sleep', ['20'], { stdio: 'ignore' }); follow(sh('true'), {}); await sleep(500); ${listening} own.kill();`, []);
+    expect(err.trim()).toBe('1 0 0');
+  }, 30_000);
+
+  test('at its natural end a signal is heard, and a second Ctrl+C is now', async () => {
+    const [told, twice] = [program('ignores'), program('ignores')];
+    const script = (one) => `follow(sh(${q(`${one.command} & true`)}), {}); setTimeout(() => {}, 700);`;
+    const [a, b] = await Promise.all([
+      ends(script(told), [told], async (child) => { await Bun.sleep(1500); child.kill('SIGTERM'); }),
+      ends(script(twice), [twice], async (child) => { await Bun.sleep(1500); child.kill('SIGINT'); await Bun.sleep(700); child.kill('SIGINT'); }),
+    ]);
+    expect([a.by, a.left, b.by, b.left]).toEqual(['SIGTERM', 0, 'SIGINT', 0]);
+    expect(b.ms).toBeLessThan(3500);
+  }, 30_000);
+
+  test('a closed terminal (SIGHUP) is an end as well, but not for who was started with nohup', async () => {
+    const [one, two] = [program(300), program(300)];
+    const hup = await ends(`follow(sh(${q(inAShell(one.command))}), {});`, [one], (child) => child.kill('SIGHUP'));
+    expect({ by: hup.by, left: hup.left, heard: one.heard() }).toEqual({ by: 'SIGHUP', left: 0, heard: ['TERM', 'tidy'] });
+    const file = path.join(dir, `nohup-${++n}.mjs`);
+    fs.writeFileSync(file, `${PRELUDE}follow(sh(${q(inAShell(two.command))}), {});`);
+    const child = spawn('/bin/sh', ['-c', `trap '' HUP; exec "${process.execPath}" "${file}"`], { stdio: 'ignore', detached: true });
+    await two.up();
+    child.kill('SIGHUP');
+    await Bun.sleep(600);
+    expect({ up: alive(child.pid), heard: two.heard() }).toEqual({ up: true, heard: [] });
+    child.kill('SIGTERM');
+    await new Promise((resolve) => child.once('exit', resolve));
+  }, 30_000);
+
+  test('a program that starts something in its own `beforeExit` has it done, also more than once', async () => {
+    const back = program(600);
+    const { by, err, left } = await ends(`let n = 0; process.on('beforeExit', () => { if (n++ >= 3) return; const run = new Run(); (async () => { if (run.isHeld) await run.mayGoOn();
+        const child = sh('sleep 0.3; exit 5'); follow(child, { ours: true }); child.on('exit', async (code) => { await run.mayGoOn({ code }); console.error(n + ':' + code); }); })(); });
+      follow(sh(${q(`${back.command} & true`)}), {}); await sleep(700);`, [back]);
+    expect({ by, err, left, heard: back.heard() }).toEqual({ by: 0, err: '1:5\n2:5\n3:5', left: 0, heard: ['TERM', 'tidy'] });
+  }, 30_000);
+
+  test('SIGHUP to a program that listens to it is not an end', async () => {
+    const one = program(100);
+    const { by, err } = await ends(`process.on('SIGHUP', () => console.error('reload')); follow(sh(${q(inAShell(one.command))}), {}); await sleep(1500); there(${q(one.said)}); process.exit(0);`, [one], (child) => child.kill('SIGHUP'));
+    expect({ by, err }).toEqual({ by: 0, err: 'reload\nthere' });
+  }, 30_000);
+
+  test('a run that leaves nothing behind does not pay for it', async () => {
+    const { by, err } = await ends(`const from = performance.now(); process.on('exit', () => console.error(Math.round(performance.now() - from) < 120)); follow(sh('true'), {});`, []);
+    expect({ by, err }).toEqual({ by: 0, err: 'true' });
+  }, 30_000);
+
+  test('a worker thread that ends takes only what is its own', async () => {
+    const [ours, theirs] = [program(100), program(100)];
+    const worker = path.join(dir, `worker-${++n}.mjs`);
+    fs.writeFileSync(worker, `${PRELUDE}follow(sh(${q(`${theirs.command} & true`)}), {}); await sleep(900);`);
+    const { err } = await ends(`const child = sh(${q(`exec ${ours.command}`)}); follow(child, {}); await sleep(600); const { Worker } = await import('node:worker_threads');
+      await new Promise((r) => new Worker(${q(worker)}).once('exit', r)); await sleep(200); there(${q(ours.said)}); there(${q(theirs.said)}); process.exit(0);`, [ours, theirs]);
+    expect(err).toBe('there\ngone');
+  }, 30_000);
+
+  test('but not a service that has detached itself', async () => {
+    const service = program(100);
+    const detach = `import { spawn } from 'node:child_process'; spawn('/bin/sh', ['-c', ${q(service.command)}], { stdio: 'ignore', detached: true }).unref();`;
+    const file = path.join(dir, `detach-${++n}.mjs`);
+    fs.writeFileSync(file, detach);
+    const { by } = await ends(`const child = sh(${q(`"${process.execPath}" "${file}"`)}); follow(child, {}); await sleep(1500);`, [service]);
+    expect({ by, there: alive(service.pid()), heard: service.heard() }).toEqual({ by: 0, there: true, heard: [] });
   }, 30_000);
 });
 
@@ -237,6 +340,15 @@ posix('SIGTERM to the whole group, as timeout(1) and a service manager send it',
     const one = program(600);
     const { by, left } = await ends(`follow(sh(${q(inAShell(one.command))}), {});`, [one], (child) => process.kill(-child.pid, 'SIGTERM'));
     expect({ by, left, heard: one.heard() }).toEqual({ by: 'SIGTERM', left: 0, heard: ['TERM', 'tidy'] });
+  }, 30_000);
+});
+
+posix('a signal between the start of a command and `follow`', () => {
+  test('is heard, and the command ends', async () => {
+    const one = program(200);
+    const { by, left } = await ends(`const child = sh(${q(inAShell(one.command))}); process.kill(process.pid, 'SIGTERM'); follow(child, {});`, [], () => {});
+    await Bun.sleep(300);
+    expect({ by, left, there: one.heard().length > 0 || Number.isNaN(one.pid()) || !alive(one.pid()) }).toEqual({ by: 'SIGTERM', left: 0, there: true });
   }, 30_000);
 });
 

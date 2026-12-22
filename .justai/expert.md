@@ -26,5 +26,6 @@ One thing: a process ends, with everything below it, and nobody else is touched.
 
 | Document | Answers |
 | --- | --- |
+| `why-end-tree-and-not-tree-kill.md` | why it exists, what `tree-kill` cannot do, side by side |
 | `end-a-process-and-everything-below-it.md` | `endTree(child)`, the steps from SIGTERM to SIGKILL, ending the commands of a program at Ctrl+C, the options |
 | `how-does-flownet-know-which-processes-are-its-own.md` | the mark `FNET_RUNS`, what is left alone, why no `ps` is needed, several programs that end together |

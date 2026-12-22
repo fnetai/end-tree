@@ -24,6 +24,7 @@ queries:
   - "How do I end what a step left in the background?"
   - "How do I end a process that leads its own process group?"
   - "What happens to children when my program calls process.exit?"
+  - "What happens to a background process when the program that started it ends?"
   - "Is there a replacement for tree-kill?"
 
   # Noun/keyword phrases
@@ -85,7 +86,13 @@ steps above and then itself, by the same signal: whoever started it sees 130 or 
 - After Ctrl+C the terminal has told everybody already, so nobody hears it twice.
 - A second Ctrl+C, half a second later or more, kills at once. A faster one is still the first.
 - If your program listens to the signal itself, it decides whether it ends. The children end.
-- When the program calls `process.exit` while they run, they are killed.
+- The program is the root: when it ends in another way (`process.exit`, an error, nothing left to do), all that its
+  commands started, and what it started itself, ends with it by the same steps. It keeps its exit code. When nothing is left
+  to do it waits, so a timer that was `unref`ed can still fire meanwhile; at `process.exit` it blocks. What detached
+  itself lives on.
+- While something that a command left behind is still there, signals are listened to, also when no command runs.
+- What a command of a worker thread left behind ends with the worker, or at `process.exit` of it, not at a signal to the program.
+- The closed terminal (SIGHUP) is an end as well, unless the program was started with `nohup` or listens to SIGHUP itself.
 
 Start the child with `childEnv()`: without its mark, what a shell left in the background cannot be
 found (`how-does-flownet-know-which-processes-are-its-own.md`).
