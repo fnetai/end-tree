@@ -519,15 +519,14 @@ posix('Design I proofs (end-tree)', () => {
     expect(ms).toBeGreaterThanOrEqual(7000);
   }, 30_000);
 
-  test('armRoot({ leaves: false }): keeps user SIGTERM handler, ends non-detached child on SIGTERM, and releases listener when child ends', async () => {
-    const one = program(300);
-    const file = path.join(dir, `arm-root-${++n}.mjs`);
+  test('armRoot({ leaves: false }): attaches listener on non-detached node:child_process spawn and releases it when child ends', async () => {
+    const file = path.join(dir, `arm-root-release-${++n}.mjs`);
     fs.writeFileSync(file, `
       import { spawn } from 'node:child_process';
       import { armRoot, backend } from ${q(END_TREE)};
       armRoot({ leaves: false });
       const before = process.listenerCount('SIGINT');
-      const child = spawn('/bin/sh', ['-c', ${q(inAShell(one.command))}], { stdio: 'ignore' });
+      const child = spawn('/bin/sh', ['-c', 'sleep 0.1'], { stdio: 'ignore' });
       const during = process.listenerCount('SIGINT');
       await new Promise((r) => child.on('exit', r));
       await new Promise((r) => setTimeout(r, 350));
@@ -544,7 +543,26 @@ posix('Design I proofs (end-tree)', () => {
     expect(info.during).toBeGreaterThan(0);
     expect(info.after).toBe(0);
     expect(info.backend).toBe(process.platform === 'darwin' ? 'kernel' : 'proc');
+  }, 30_000);
+
+  test('armRoot({ leaves: false }): ends bare non-detached node:child_process child on SIGTERM', async () => {
+    const one = program(300);
+    const file = path.join(dir, `arm-root-sigterm-${++n}.mjs`);
+    fs.writeFileSync(file, `
+      import { spawn } from 'node:child_process';
+      import { armRoot } from ${q(END_TREE)};
+      armRoot({ leaves: false });
+      spawn('/bin/sh', ['-c', ${q(inAShell(one.command))}], { stdio: 'ignore' });
+      setTimeout(() => {}, 25000);
+    `);
+    const run = spawn(process.execPath, [file], { stdio: 'ignore' });
+    await one.up();
+    run.kill('SIGTERM');
+    const code = await new Promise((r) => run.once('exit', (c, s) => r(s ?? c)));
+    await Bun.sleep(200);
+    expect(code).toBe('SIGTERM');
     expect(alive(one.pid())).toBe(false);
+    expect(one.heard()).toContain('TERM');
   }, 30_000);
 
   test('armRoot({ leaves: false }): bare node:child_process spawn with detached: true stays alive', async () => {
