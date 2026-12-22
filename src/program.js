@@ -245,7 +245,7 @@ let notYet = null;
 /** Who was started with `nohup` is not to hear that the terminal is gone; and to listen would undo it. */
 const heardHere = () => Object.keys(SIGNALS).filter((name) => name !== 'SIGHUP' || ignores(process.pid, 1) === false);
 
-/** Signals are listened to while a command runs. Between two of them the program just ends, as any other. */
+/** Signals are listened to while a command runs, or something that one left behind. Else the program just ends, as any other. */
 function listen() {
   clearTimeout(notYet);
   if (listening) return;
@@ -257,6 +257,7 @@ function listenNoMore({ at } = {}) {
   clearTimeout(notYet);
   const stop = () => {
     if (running.size > 0 || endings.size > 0 || first !== null || !listening) return;
+    if (!nobodyIsLeft()) return; // Asked again when the next command is done
     listening = false;
     for (const name of Object.keys(SIGNALS)) process.off(name, listeners[name]);
   };

@@ -255,6 +255,15 @@ posix('the program is the root: what its commands started ends with it, however 
     expect({ by, left, heard: own.heard() }).toEqual({ by: 2, left: 0, heard: ['TERM', 'tidy'] });
   }, 30_000);
 
+  test('also by a signal while no command runs', async () => {
+    const ways = [['SIGTERM', (child) => child.kill('SIGTERM')], ['SIGINT', (child) => process.kill(-child.pid, 'SIGINT')]]; // Ctrl+C goes to everybody
+    for (const [sig, tell] of ways) {
+      const back = program(200);
+      const { by, left, ms } = await ends(`follow(sh(${q(`${back.command} & true`)}), {}); await sleep(4000);`, [back], async (child) => { await Bun.sleep(600); tell(child); });
+      expect({ by, left, inTime: ms < 3000, tidy: back.heard().at(-1) }).toEqual({ by: sig, left: 0, inTime: true, tidy: 'tidy' });
+    }
+  }, 30_000);
+
   test('at its natural end a signal is heard, and a second Ctrl+C is now', async () => {
     const [told, twice] = [program('ignores'), program('ignores')];
     const script = (one) => `follow(sh(${q(`${one.command} & true`)}), {}); setTimeout(() => {}, 700);`;
