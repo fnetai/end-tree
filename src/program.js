@@ -161,6 +161,9 @@ async function endAll({ heard, signalled }) {
     return signalCode in SIGNALS || Object.values(SIGNALS).includes(exitCode);
   };
   await endTree(treeOf(children, { starts: shared.starts, mark: mark(), whole: leaving && isProgram() }), { grace: graceOf(children), heard, told: shared.told, signalled, endedBySignal, speakers, hurry: shared.hurry, blind: blind(children) });
+  // removeAllListeners() above strips watchSpawns()'s exit listener too; clear ended children from ownChildren
+  // so a staying program (leaves: false) can still release signal listeners via listenNoMore().
+  for (const child of children) ownChildren.delete(child);
 }
 const OURS = Symbol('a command that asks whether it may go on');
 
@@ -353,6 +356,7 @@ function watchSpawns() {
   try {
     const dc = builtin('diagnostics_channel');
     if (typeof dc?.tracingChannel !== 'function') return;
+    const errorMonitor = builtin('events')?.errorMonitor;
     dc.tracingChannel('child_process.spawn').subscribe({
       start(message) {
         if (message?.process) spawnMeta.set(message.process, { detached: message.options?.detached === true });
@@ -364,11 +368,14 @@ function watchSpawns() {
         done = false;
         listen();
         const doneOne = () => {
+          child.off?.('exit', doneOne);
+          if (errorMonitor) child.off?.(errorMonitor, doneOne);
           ownChildren.delete(child);
           if (ownChildren.size === 0) listenNoMore();
         };
         child.once('exit', doneOne);
-        child.once('error', doneOne);
+        // Observe spawn errors (e.g. ENOENT) without suppressing Node/Bun's unhandled 'error' throw.
+        if (errorMonitor) child.once(errorMonitor, doneOne);
       },
     });
   } catch {

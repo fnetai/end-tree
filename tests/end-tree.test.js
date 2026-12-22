@@ -636,4 +636,79 @@ posix('Design I proofs (end-tree)', () => {
     expect(parsed.grace).toBe(5000);
     expect(parsed.backend).toBe(process.platform === 'darwin' ? 'kernel' : 'proc');
   }, 60_000);
+
+  test('armRoot watchSpawns uses errorMonitor so ENOENT in user code still throws loudly', async () => {
+    const file = path.join(dir, `arm-enoent-${++n}.mjs`);
+    fs.writeFileSync(file, `
+      import { spawn } from 'node:child_process';
+      import { armRoot } from ${q(END_TREE)};
+      armRoot({ leaves: false });
+      spawn('/nonexistent-fnet-binary-531', [], { stdio: 'ignore' });
+      setTimeout(() => process.exit(0), 1000);
+    `);
+    const run = spawn(process.execPath, [file], { stdio: ['ignore', 'ignore', 'pipe'] });
+    let err = '';
+    run.stderr.on('data', (d) => { err += d; });
+    const code = await new Promise((r) => run.once('exit', (c, s) => r(s ?? c)));
+    expect(code).not.toBe(0);
+    expect(err).toMatch(/ENOENT/);
+  }, 30_000);
+
+  test('armRoot releases signal listeners even after endAll strips child listeners on a staying program', async () => {
+    const file = path.join(dir, `arm-endall-release-${++n}.mjs`);
+    fs.writeFileSync(file, `
+      import { spawn } from 'node:child_process';
+      import { armRoot, follow } from ${q(END_TREE)};
+      armRoot({ leaves: false });
+      process.on('SIGTERM', () => {}); // keep program alive so endAll runs with leaving=false
+      const c = spawn('/bin/sleep', ['20'], { stdio: 'ignore' });
+      follow(c);
+      setTimeout(() => process.kill(process.pid, 'SIGTERM'), 150);
+      setTimeout(() => {
+        console.log(JSON.stringify({ sigintListeners: process.listenerCount('SIGINT') }));
+        process.exit(0);
+      }, 900);
+    `);
+    const run = spawn(process.execPath, [file], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '';
+    run.stdout.on('data', (d) => { out += d; });
+    const code = await new Promise((r) => run.once('exit', (c, s) => r(s ?? c)));
+    expect(code).toBe(0);
+    expect(JSON.parse(out.trim()).sigintListeners).toBe(0);
+  }, 30_000);
+
+  test('armRoot with no child running leaves a Bun CPU loop on default SIGINT', async () => {
+    const file = path.join(dir, `arm-cpu-loop-${++n}.mjs`);
+    fs.writeFileSync(file, `
+      import { armRoot } from ${q(END_TREE)};
+      armRoot({ leaves: false });
+      while (true) {}
+    `);
+    const run = spawn(process.execPath, [file], { stdio: ['ignore', 'ignore', 'ignore'] });
+    await Bun.sleep(200);
+    run.kill('SIGINT');
+    const code = await new Promise((r) => run.once('exit', (c, s) => r(s ?? c)));
+    expect(code).toBe('SIGINT');
+  }, 15_000);
+
+  test('mixed-version end-tree 0.2.0 shared state shape + 0.3.0 tell each child once', async () => {
+    const [one, two] = [program(500), program(500)];
+    const copy = path.join(dir, `copy-030-${++n}`);
+    fs.cpSync(path.dirname(END_TREE), copy, { recursive: true });
+    const { by, left } = await ends(
+      `// Seed the 0.2.0 shape (no hurry/maxGrace/rootArmed/rootLeaves) before loading the second copy.
+       const s = globalThis[Symbol.for('@fnet/ending')] = { ending: new Set(), listeners: new Set(), id: null };
+       const other = await import(${q(path.join(copy, 'index.js'))});
+       follow(sh(${q(inAShell(one.command))}), {});
+       other.follow(spawn('/bin/sh', ['-c', ${q(inAShell(two.command))}], { stdio: 'ignore', env: other.childEnv() }), {});`,
+      [one, two],
+      (child) => child.kill('SIGTERM')
+    );
+    expect({ by, left, one: one.heard(), two: two.heard() }).toEqual({
+      by: 'SIGTERM',
+      left: 0,
+      one: ['TERM', 'tidy'],
+      two: ['TERM', 'tidy'],
+    });
+  }, 30_000);
 });
