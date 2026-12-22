@@ -193,6 +193,19 @@ posix("the system's own programs, which on macOS hide their environment", () => 
     expect(ms).toBeLessThan(2000);
   }, 30_000);
 
+  test('two shells below the command, when Ctrl+C or SIGTERM ends both at once', async () => {
+    for (const name of ['SIGINT', 'SIGTERM']) {
+      const [one, held] = [systemSleep(), program(100)];
+      // It ignores both, so it only ends when it is found.
+      const inner = `trap "" INT TERM; ${one.command.replaceAll('"', '')}; trap - INT TERM; ${held.command.replaceAll('"', '')}; true`;
+      const { by, left } = await ends(`const child = sh(${q(`/bin/sh -c '${inner}'; true`)}); follow(child, { grace: 1500 }); child.on('exit', () => {}); setTimeout(() => {}, 20000);`, [one, held], async (child) => {
+        await Bun.sleep(200);
+        process.kill(-child.pid, name);
+      });
+      expect({ by, left }).toEqual({ by: name, left: 0 });
+    }
+  }, 40_000);
+
   test('of others are left alone: of the script beside us, of the script that became us, and those that the program starts itself', async () => {
     const [beside, before, own, held] = [systemSleep(), systemSleep(), systemSleep(), program(100)];
     const [file, number] = [path.join(dir, `beside-${++n}.mjs`), path.join(dir, `number-${n}`)];

@@ -3,7 +3,7 @@
  * and the program ends once, when the last of them is done (fnetai/cli#515).
  */
 import { GRACE, endTree, endings, killNow } from './end-trees.js';
-import { startOf } from './machine.js';
+import { knowsOrigins, readTable, startOf } from './machine.js';
 import { Tree } from './tree.js';
 
 const builtin = (name) => process.getBuiltinModule(`node:${name}`);
@@ -23,7 +23,7 @@ const shared = (globalThis[Symbol.for('@fnet/ending')] ??= { ending: new Set(), 
 shared.told ??= new Set(); // The copy in @fnet/shell-flow 0.5.0 does not know it
 
 const managers = new Set();
-const running = new Map(); // child process -> { grace, mark, blind, root }
+const running = new Map(); // child process -> { grace, mark, blind, root, seen }
 const groups = new Set(); // every group that was made for a command
 const starts = new Set(); // and which processes the commands were, for what they left behind
 let lastGrace = GRACE; // for what the last command left behind
@@ -105,7 +105,12 @@ const hasEnded = (child) => (child.exitCode ?? child.signalCode ?? null) !== nul
 
 /** What a tree has to know about a command. */
 const rootOf = (child, group = false) => ({ pid: child.pid, started: hasEnded(child) ? null : startOf(child.pid), group, get ended() { return hasEnded(child); } });
-const treeOf = (children, more) => new Tree({ roots: children.map((child) => running.get(child)?.root ?? rootOf(child)), allGroups: groups, ...more });
+const treeOf = (children, { starts: before = [], mark: one = null } = {}) => new Tree({
+  roots: children.map((child) => running.get(child)?.root ?? rootOf(child)),
+  starts: [...before, ...children.flatMap((child) => [...(running.get(child)?.seen?.starts ?? [])])],
+  mark: one,
+  allGroups: groups,
+});
 const blind = (children) => () => children.forEach((child) => running.get(child)?.blind?.());
 
 async function endAll({ heard }) {
@@ -241,6 +246,40 @@ function listenNoMore({ at } = {}) {
   return undefined;
 }
 
+/**
+ * Who comes from a command is known by who started it, but only while that chain is known: `sh -c 'sleep 60 & x'`
+ * below another shell is lost when both end at once, as at Ctrl+C, and a `sleep` of macOS hides its mark. So the
+ * trees are looked at while commands run: soon after one starts, and more and more seldom. A look takes half a
+ * millisecond.
+ */
+let look = null;
+let wait = 0;
+function lookIn(ms) {
+  const at = Date.now() + ms;
+  if (look && look.at <= at) return; // Sooner, but never later: commands may start all the time
+  clearTimeout(look?.timer);
+  look = { at, timer: setTimeout(lookAround, ms) };
+  look.timer.unref?.();
+}
+
+function lookAround() {
+  look = null;
+  const table = readTable();
+  for (const { seen } of running.values()) if (table) seen?.update(table);
+  if (running.size === 0) return;
+  wait = Math.min(wait * 2, 1000);
+  lookIn(wait);
+}
+
+/** Commands of which only what they left behind may still be there. */
+function remember(some) {
+  for (const started of some) starts.add(started);
+  for (const oldest of starts) {
+    if (starts.size <= 10_000) return;
+    starts.delete(oldest);
+  }
+}
+
 let watchingExit = false;
 const onExit = () => killNow([...running].map(([child, { mark: step }]) => treeOf([child], { mark: step })));
 
@@ -275,11 +314,12 @@ export function follow(child, { grace = GRACE, mark: step = null, group = false,
   child[OURS] = ours;
   lastGrace = grace;
   const root = rootOf(child, group);
-  running.set(child, { grace, mark: step, blind: onBlind, root });
+  running.set(child, { grace, mark: step, blind: onBlind, root, seen: knowsOrigins() ? new Tree({ roots: [root], allGroups: groups }) : null });
   if (group) groups.add(child.pid);
-  if (root.started) {
-    starts.add(root.started);
-    if (starts.size > 10_000) starts.delete(starts.values().next().value);
+  if (root.started) remember([root.started]);
+  if (knowsOrigins()) {
+    wait = 20;
+    lookIn(wait);
   }
   watchExit();
   listen();
@@ -294,6 +334,8 @@ export function follow(child, { grace = GRACE, mark: step = null, group = false,
 }
 
 function forget(child) {
+  const seen = running.get(child)?.seen;
+  if (seen) remember(seen.living);
   if (running.delete(child)) listenNoMore();
 }
 

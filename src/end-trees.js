@@ -53,6 +53,7 @@ export async function endTree(tree, options) {
 
 async function end(tree, { grace = GRACE, heard = false, told, program = false, endedBySignal = () => false, speakers = () => [], hurry = {}, blind = () => {} }) {
   const { roots } = tree;
+  if (Number.isNaN(Number(grace))) grace = GRACE; // It would never be over
   if (process.platform === 'win32') return Promise.all(roots.filter((root) => !root.ended).map((root) => endOnWindows(root.pid)));
   const began = Date.now();
   const over = () => hurry.now === true || Date.now() - began >= grace;

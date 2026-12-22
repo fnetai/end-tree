@@ -19,6 +19,9 @@ export function readTable() {
   return mac() ? fromKernel() : fromPs();
 }
 
+/** Does it say who started a process, also when that one has ended? */
+export const knowsOrigins = () => process.platform === 'darwin' && mac() !== null;
+
 /** `started` of one process, or null. */
 export function startOf(pid) {
   if (process.platform === 'linux') return statOf(pid)?.started ?? null;
