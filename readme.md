@@ -19,7 +19,7 @@ It is also how a whole program ends its commands at Ctrl+C and SIGTERM. `@fnet/s
 import { childEnv, follow } from '@fnet/end-tree';
 
 const child = spawn('my-server', { env: childEnv() });
-follow(child); // ends with this program, with everything below it
+follow(child); // ends with this program, however that ends, with everything below it
 ```
 
-The rules, the options and what it can not do: [.justai/expert/](.justai/expert.md).
+Why it exists beside `tree-kill`, the rules, the options and what it can not do: [.justai/expert/](.justai/expert.md).

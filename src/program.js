@@ -2,12 +2,12 @@
  * How the commands of a program end: one place for all that starts commands in it, so that they end together
  * and the program ends once, when the last of them is done (fnetai/cli#515).
  */
-import { GRACE, endTree, endings, killNow } from './end-trees.js';
-import { knowsOrigins, readTable, startOf } from './machine.js';
+import { GRACE, endTree, endTreeNow, endings } from './end-trees.js';
+import { ignores, knowsOrigins, readTable, startOf } from './machine.js';
 import { Tree } from './tree.js';
 
 const builtin = (name) => process.getBuiltinModule(`node:${name}`);
-const SIGNALS = { SIGINT: 130, SIGTERM: 143 };
+const SIGNALS = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129, SIGQUIT: 131 };
 const ERRORS = ['uncaughtException', 'unhandledRejection'];
 /** A second Ctrl+C sooner than this is still the first one: a flow in a flow hears one press more than once. */
 const TWICE = 500;
@@ -18,14 +18,16 @@ const TWICE = 500;
  * - `listeners`: their listeners for signals. Any other listener belongs to the program.
  * - `id`: the mark of this program. Everything it starts inherits it, below those of the programs above.
  * - `told`: which processes were told to end, by number and start.
+ * - `groups`: every group that was made for a command.
+ * - `starts`: which processes the commands were, for what they left behind.
  */
 const shared = (globalThis[Symbol.for('@fnet/ending')] ??= { ending: new Set(), listeners: new Set(), id: null });
-shared.told ??= new Set(); // The copy in @fnet/shell-flow 0.5.0 does not know it
+shared.told ??= new Set(); // Older copies do not know these
+shared.groups ??= new Set();
+shared.starts ??= new Set();
 
 const managers = new Set();
 const running = new Map(); // child process -> { grace, mark, blind, root, seen }
-const groups = new Set(); // every group that was made for a command
-const starts = new Set(); // and which processes the commands were, for what they left behind
 let lastGrace = GRACE; // for what the last command left behind
 let struck = 0; // when a command was last ended by a signal, and not by us
 let first = null; // the signal or error that ends the commands, while they end
@@ -34,6 +36,8 @@ let over = null; // a promise: they have ended
 let ends = 0; // how often commands were told to end: a run that began before the last time is over
 let last = null; // by what
 let pressed = 0; // the last SIGINT
+let since = 0; // when the end began that is going on
+let asked = null; // a signal that came while the program was ending by itself
 let hurry = { now: false };
 const cleanups = new Set();
 
@@ -55,7 +59,13 @@ const mark = () => (shared.id ??= newMark());
  * FNET_RUNS as a command inherits it: a mark for each program above, ours, and that of the step that starts it,
  * so that what one step left behind can be told from what another did.
  */
-export const marks = (step) => [process.env.FNET_RUNS, mark(), step].filter(Boolean).join(':');
+export function marks(step) {
+  // Something is about to be started: from here on, and not only when it is followed, a signal finds us listening.
+  listen();
+  if (running.size === 0) listenNoMore();
+  return line(step);
+}
+const line = (step) => [process.env.FNET_RUNS, mark(), step].filter(Boolean).join(':');
 
 /** The environment for a command. Whoever starts a process and gives it to `follow` starts it with this. */
 export const childEnv = (env, step) => ({ ...process.env, ...env, FNET_RUNS: marks(step) });
@@ -65,7 +75,7 @@ export const childEnv = (env, step) => ({ ...process.env, ...env, FNET_RUNS: mar
  * writes its number in it, and those above leave what is below that number to it.
  */
 function meeting() {
-  const [topmost] = marks().split(':');
+  const [topmost] = line().split(':');
   return { folder: builtin('path').join(builtin('os').tmpdir(), `fnet-ending-${topmost}`), ours: topmost === shared.id };
 }
 
@@ -105,24 +115,25 @@ const hasEnded = (child) => (child.exitCode ?? child.signalCode ?? null) !== nul
 
 /** What a tree has to know about a command. */
 const rootOf = (child, group = false) => ({ pid: child.pid, started: hasEnded(child) ? null : startOf(child.pid), group, get ended() { return hasEnded(child); } });
-const treeOf = (children, { starts: before = [], mark: one = null } = {}) => new Tree({
-  roots: children.map((child) => running.get(child)?.root ?? rootOf(child)),
+const treeOf = (children, { starts: before = [], mark: one = null, others = [], whole = false } = {}) => new Tree({
+  roots: [...children.map((child) => running.get(child)?.root ?? rootOf(child)), ...others],
   starts: [...before, ...children.flatMap((child) => [...(running.get(child)?.seen?.starts ?? [])])],
   mark: one,
-  allGroups: groups,
+  allGroups: shared.groups,
+  whole,
 });
+const graceOf = (children) => (children.length > 0 ? Math.max(...children.map((child) => running.get(child).grace)) : lastGrace);
 const blind = (children) => () => children.forEach((child) => running.get(child)?.blind?.());
 
-async function endAll({ heard }) {
+async function endAll({ heard, signalled }) {
   const children = [...running.keys()];
-  const grace = children.length > 0 ? Math.max(...children.map((child) => running.get(child).grace)) : lastGrace;
   // A listener of whoever started a process itself would end the program while others are still ending.
   for (const child of children) if (!child[OURS]) child.removeAllListeners();
   const endedBySignal = (pid) => {
     const { exitCode, signalCode } = children.find((child) => child.pid === pid);
     return signalCode in SIGNALS || Object.values(SIGNALS).includes(exitCode);
   };
-  await endTree(treeOf(children, { starts, mark: mark() }), { grace, heard, told: shared.told, program: true, endedBySignal, speakers, hurry, blind: blind(children) });
+  await endTree(treeOf(children, { starts: shared.starts, mark: mark(), whole: leaving && isProgram() }), { grace: graceOf(children), heard, told: shared.told, signalled, endedBySignal, speakers, hurry, blind: blind(children) });
 }
 const OURS = Symbol('a command that asks whether it may go on');
 
@@ -146,14 +157,15 @@ function othersListen(name) {
   return others > (signalExit && name in SIGNALS ? signalExit.count ?? 1 : 0);
 }
 
-function begin(name, { heard = false, leaves, end }) {
+function begin(name, { heard = false, signalled = name in SIGNALS, leaves, end }) {
   first = name;
   last = name;
+  since = Date.now();
   leaving = leaves;
   ends += 1;
   hurry = { now: false };
   const silent = speak();
-  const ended = endAll({ heard }).catch(() => {});
+  const ended = endAll({ heard, signalled }).catch(() => {});
   shared.ending.add(ended);
   over = settle(ended).then(() => {
     silent();
@@ -190,6 +202,7 @@ async function settle(ours) {
 
 function onSignal(name) {
   if (first !== null) {
+    if (first === 'end') asked ??= name;
     if (name !== 'SIGINT') return;
     const now = Date.now();
     if (pressed > 0 && now - pressed >= TWICE) hurry.now = true;
@@ -201,13 +214,16 @@ function onSignal(name) {
     // A command that the same signal has just ended: it went to the whole group, and everybody has heard it.
     heard: name === 'SIGINT' || Date.now() - struck < 200 ? name : false,
     leaves: [...managers].some((manager) => manager.leaves) || !othersListen(name),
-    end() {
-      // By the signal itself, so that whoever started this program sees how it ended.
-      for (const one of Object.keys(SIGNALS)) process.off(one, listeners[one]);
-      setTimeout(() => process.exit(SIGNALS[name]), 500);
-      process.kill(process.pid, name);
-    },
+    end: () => leaveBy(name),
   });
+}
+
+/** By the signal itself, so that whoever started this program sees how it ended. */
+function leaveBy(name) {
+  done = true;
+  for (const one of Object.keys(SIGNALS)) process.off(one, listeners[one]);
+  setTimeout(() => process.exit(SIGNALS[name]), 500);
+  process.kill(process.pid, name);
 }
 
 function onError(kind, error) {
@@ -224,12 +240,15 @@ for (const one of Object.values({ ...listeners, ...errorListeners })) shared.lis
 let listening = false;
 let notYet = null;
 
+/** Who was started with `nohup` is not to hear that the terminal is gone; and to listen would undo it. */
+const heardHere = () => Object.keys(SIGNALS).filter((name) => name !== 'SIGHUP' || ignores(process.pid, 1) === false);
+
 /** Signals are listened to while a command runs. Between two of them the program just ends, as any other. */
 function listen() {
   clearTimeout(notYet);
   if (listening) return;
   listening = true;
-  for (const name of Object.keys(SIGNALS)) process.on(name, listeners[name]);
+  for (const name of heardHere()) process.on(name, listeners[name]);
 }
 
 function listenNoMore({ at } = {}) {
@@ -273,21 +292,76 @@ function lookAround() {
 
 /** Commands of which only what they left behind may still be there. */
 function remember(some) {
-  for (const started of some) starts.add(started);
-  for (const oldest of starts) {
-    if (starts.size <= 10_000) return;
-    starts.delete(oldest);
+  for (const started of some) shared.starts.add(started);
+  for (const oldest of shared.starts) {
+    if (shared.starts.size <= 10_000) return;
+    shared.starts.delete(oldest);
   }
 }
 
 let watchingExit = false;
-const onExit = () => killNow([...running].map(([child, { mark: step }]) => treeOf([child], { mark: step })));
 
-/** `process.exit` in the middle leaves nothing behind either. */
+/**
+ * The program is the root of all that its commands started: when it ends, however it ends, that ends with it, in
+ * the same order as at a signal. A worker thread is not the program: only its own commands end with it.
+ */
+const isProgram = () => builtin('worker_threads').isMainThread;
+
+let done = false; // it has ended, and nothing was started since
+
+/** There is nothing left to do: the end can be waited for, and a signal is heard meanwhile. */
+function onNothingLeft() {
+  if (first !== null || done) return;
+  if (nobodyIsLeft()) {
+    done = true;
+    return;
+  }
+  listen();
+  begin('end', {
+    leaves: true,
+    end() {
+      if (asked) return leaveBy(asked);
+      done = true;
+      first = null;
+      listenNoMore({ at: 'once' });
+      return undefined;
+    },
+  });
+}
+
+/** Most runs leave nothing behind, and are not to pay for it. */
+function nobodyIsLeft() {
+  const tree = wholeTree();
+  for (let looks = 0; looks < 2; looks++) {
+    const table = readTable();
+    if (!table) return running.size === 0;
+    tree.update(table);
+    if (tree.pids.length > 0) return false;
+  }
+  return true;
+}
+
+const wholeTree = (others = []) => treeOf([...running.keys()], { starts: shared.starts, mark: mark(), others, whole: isProgram() });
+
+/** `process.exit`: nothing can be waited for by a promise, so the program blocks until it is done. */
+function onExit() {
+  if (done) return;
+  try {
+    const children = [...running.keys()];
+    const tree = wholeTree([...endings].flatMap((one) => one.roots));
+    // Its time began with the signal, if there was one.
+    const grace = first === null ? graceOf(children) : Math.max(0, graceOf(children) - (Date.now() - since));
+    endTreeNow(tree, { grace, told: shared.told, speakers, blind: blind(children) });
+  } catch (error) {
+    report(error); // and the exit code stays what it is
+  }
+}
+
 function watchExit() {
   if (watchingExit) return;
   watchingExit = true;
   process.on('exit', onExit);
+  process.on('beforeExit', onNothingLeft);
 }
 
 /** Something to undo when the program ends while commands run. Returns how to take it back. */
@@ -297,8 +371,8 @@ export function atEnd(clean) {
 }
 
 /**
- * Follows a child process until it ends, so that it ends with the program: at Ctrl+C and SIGTERM in order, and at
- * `process.exit` at once.
+ * Follows a child process until it ends, so that it ends with the program, however that ends: at Ctrl+C and SIGTERM,
+ * at `process.exit`, by an error, or because there is nothing left to do.
  *
  * - `grace`: how long it has to end, in milliseconds.
  * - `mark`: that of the step which starts it, as given to `childEnv` or `marks`.
@@ -313,9 +387,10 @@ export function follow(child, { grace = GRACE, mark: step = null, group = false,
   if (!child.pid) return release; // It did not start, and says so itself
   child[OURS] = ours;
   lastGrace = grace;
+  done = false;
   const root = rootOf(child, group);
-  running.set(child, { grace, mark: step, blind: onBlind, root, seen: knowsOrigins() ? new Tree({ roots: [root], allGroups: groups }) : null });
-  if (group) groups.add(child.pid);
+  running.set(child, { grace, mark: step, blind: onBlind, root, seen: knowsOrigins() ? new Tree({ roots: [root], allGroups: shared.groups }) : null });
+  if (group) shared.groups.add(child.pid);
   if (root.started) remember([root.started]);
   if (knowsOrigins()) {
     wait = 20;
@@ -384,6 +459,11 @@ export class Run {
   /** Was it told to end? */
   get isOver() {
     return this.#began < ends;
+  }
+
+  /** Is `mayGoOn` to be asked? Asking costs a turn, and what starts side by side would start in another order. */
+  get isHeld() {
+    return first !== null || this.isOver;
   }
 
   /**

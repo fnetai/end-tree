@@ -8,7 +8,8 @@ const builtin = (name) => process.getBuiltinModule(name);
  * The processes, as a Map of pid to
  * - `parent`, `group`
  * - `started`: tells a process from a later one that was given the same number
- * - `origin`: the `started` of the process that started it, which stays when that one ends (macOS, else null)
+ * - `origin`: the `started` of the process that started it, which stays when that one ends (macOS, else null).
+ *   A shell that ends before its child has become the program it runs takes it along: then it is '1'.
  *
  * Those that have ended and only wait to be asked for (zombies) are not in it. It is null when the machine
  * does not say.
@@ -48,12 +49,15 @@ export function carriers(pids, mark) {
   return lines.filter((line) => line.includes(mark)).map((line) => Number.parseInt(line, 10));
 }
 
-/** Does it ignore SIGINT? Null where the machine does not say. */
-export function isDeaf(pid) {
-  if (process.platform === 'darwin') return mac()?.ignores(pid, 2) ?? null;
+/** Does macOS hide the environment of this process? Unsure is no. */
+export const hides = (pid) => knowsOrigins() && mac().start(pid)?.includes('PATH=') === false;
+
+/** Does it ignore this signal, by its number (SIGHUP 1, SIGINT 2)? Null where the machine does not say. */
+export function ignores(pid, number) {
+  if (process.platform === 'darwin') return mac()?.ignores(pid, number) ?? null;
   try {
     const ignored = /^SigIgn:\s*([0-9a-f]+)$/m.exec(builtin('node:fs').readFileSync(`/proc/${pid}/status`, 'utf8'));
-    return ignored ? (Number.parseInt(ignored[1].at(-1), 16) & 2) !== 0 : null;
+    return ignored ? (Number.parseInt(ignored[1].at(-1), 16) & (1 << (number - 1))) !== 0 : null;
   } catch {
     return null;
   }
@@ -186,8 +190,9 @@ function fromKernel() {
 
 function ps(args) {
   const options = { env: { ...process.env, LC_ALL: 'C' }, encoding: 'utf8', timeout: 1000, killSignal: 'SIGKILL', maxBuffer: 64 * 1024 * 1024 };
-  const { status, stdout } = builtin('node:child_process').spawnSync('ps', args, options);
-  return status === 0 ? stdout : '';
+  const { status, stdout, pid } = builtin('node:child_process').spawnSync('ps', args, options);
+  // It is a child of ours itself, and has ended.
+  return status === 0 ? stdout.split('\n').filter((line) => Number.parseInt(line, 10) !== pid).join('\n') : '';
 }
 
 function fromPs() {

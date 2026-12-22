@@ -1,4 +1,4 @@
-import { carriers } from './machine.js';
+import { carriers, hides } from './machine.js';
 
 /**
  * Commands, and every process that comes from them. Whether one does is never guessed:
@@ -7,6 +7,10 @@ import { carriers } from './machine.js';
  * - or it was started by one that did (macOS keeps that when the parent has ended),
  * - or it carries the mark of the command in its environment,
  * - or it is in a process group that was made for the command.
+ *
+ * When the program itself ends (`whole`) it is the root, and what it started itself belongs to it as well. So does,
+ * on macOS, a program of the system that has lost its parent in the group that we lead, started after our first
+ * command, if its origin was lost, or is gone and nobody else can be in the group: we are at a terminal.
  *
  * The second and third count only in our own group and in groups made for commands: who has left them, as a
  * service does that a command starts for good, has left on purpose.
@@ -20,18 +24,21 @@ export class Tree {
   #mark;
   #groups;
   #allGroups;
+  #whole;
 
   /**
    * - `roots`: the commands, { pid, started, group }; they may have ended.
    * - `starts`: `started` of commands of which nothing else is known any more.
    * - `mark`: what everything from these commands has in its environment.
    * - `allGroups`: every group that this program ever made for a command.
+   * - `whole`: it is the tree of the program itself, which is ending.
    */
-  constructor({ roots, starts = [], mark = null, allGroups = new Set() }) {
+  constructor({ roots, starts = [], mark = null, allGroups = new Set(), whole = false }) {
     this.roots = roots;
     this.#mark = mark;
     this.#groups = new Set(roots.filter((root) => root.group).map((root) => root.pid));
     this.#allGroups = allGroups;
+    this.#whole = whole;
     for (const started of [...starts, ...roots.map((root) => root.started)]) if (started) this.#starts.add(started);
     this.#kept = new Set(this.#starts);
   }
@@ -60,6 +67,20 @@ export class Tree {
       else if (group) this.#groups.delete(pid);
     }
     if (this.#mark) carriers([...others.keys()].filter((pid) => near(others.get(pid))), this.#mark).forEach(take);
+    if (this.#whole && ours === process.pid && this.#kept.size > 0) {
+      const first = Math.min(...[...this.#kept].map(Number));
+      const living = new Set([...table.values()].map((one) => one.started));
+      // The first of a shell pipeline leads the group of its neighbours, and does not write to the terminal.
+      const alone = Boolean(process.stdout?.isTTY);
+      for (const [pid, one] of others) {
+        const lost = one.origin === '1' || (alone && !living.has(one.origin));
+        if (lost && one.parent === 1 && one.group === ours && Number(one.started) > first && hides(pid)) take(pid);
+      }
+    }
+    if (this.#whole) {
+      const me = table.get(process.pid);
+      for (const [pid, one] of others) if (near(one) && (one.parent === process.pid || (one.origin !== null && one.origin === me?.started))) take(pid);
+    }
     for (let grew = true; grew;) {
       grew = false;
       for (const [pid, one] of others) {
