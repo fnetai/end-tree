@@ -77,8 +77,9 @@ taken as well; inside a script it can be left.
 ## No `ps`
 
 Linux is read from `/proc`, and macOS is asked by its kernel (libproc, through `bun:ffi`): all processes in
-half a millisecond, and with a number for each that is never used again. `ps` is used only where neither
-is there. On Windows `taskkill /T /F` ends the tree.
+about a millisecond, and with a number for each that is never used again. `ps` is used only where neither
+is there (and Bun on macOS warns once to stderr if it ever falls back to `ps`). `backend()` reports which
+reader is active (`'kernel'`, `'proc'`, `'ps'`, `'windows'`). On Windows `taskkill /T /F` ends the tree.
 
 ## Programs inside programs
 

@@ -14,10 +14,42 @@ const builtin = (name) => process.getBuiltinModule(name);
  * Those that have ended and only wait to be asked for (zombies) are not in it. It is null when the machine
  * does not say.
  */
+let selectedBackend = null;
+let warnedPs = false;
+
+/** Which backend this machine uses to read processes: 'kernel', 'proc', 'ps', 'windows', or null before first use. */
+export const backend = () => selectedBackend;
+
+function warnMacPsFallback(reason) {
+  if (warnedPs || process.platform !== 'darwin' || !globalThis.Bun) return;
+  warnedPs = true;
+  try {
+    console.error(`[end-tree] warning: macOS kernel process reader unavailable${reason ? ` (${reason})` : ''}; falling back to ps (slower, blind to SIP-hidden origins)`);
+  } catch {
+    // stderr may be closed
+  }
+}
+
 export function readTable() {
-  if (process.platform === 'win32') return null;
-  if (process.platform === 'linux') return fromProc() ?? fromPs();
-  return mac() ? fromKernel() : fromPs();
+  if (process.platform === 'win32') {
+    selectedBackend = 'windows';
+    return null;
+  }
+  if (process.platform === 'linux') {
+    const table = fromProc();
+    if (table) {
+      selectedBackend = 'proc';
+      return table;
+    }
+    selectedBackend = 'ps';
+    return fromPs();
+  }
+  if (mac()) {
+    selectedBackend = 'kernel';
+    return fromKernel();
+  }
+  selectedBackend = 'ps';
+  return fromPs();
 }
 
 /** Does it say who started a process, also when that one has ended? */
@@ -73,6 +105,9 @@ export function signal(pid, name) {
   }
 }
 
+/** Windows seam for Job Object attachment (#527); no-op today. */
+export function followOnWindows(_pid) {}
+
 /** Windows ends a tree itself, and at once: its programs cannot be asked. */
 export function endOnWindows(pid) {
   return new Promise((resolve) => {
@@ -126,8 +161,11 @@ function mac() {
   if (kernel !== undefined) return kernel;
   try {
     kernel = openKernel(builtin('bun:ffi').dlopen);
-  } catch {
+    selectedBackend = 'kernel';
+  } catch (error) {
     kernel = null; // Not Bun, or it is not allowed here
+    selectedBackend = 'ps';
+    warnMacPsFallback(error instanceof Error ? error.message : String(error));
   }
   return kernel;
 }

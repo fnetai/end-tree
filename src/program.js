@@ -2,15 +2,17 @@
  * How the commands of a program end: one place for all that starts commands in it, so that they end together
  * and the program ends once, when the last of them is done (fnetai/cli#515).
  */
+import { SPEC } from './constants.js';
 import { GRACE, endTree, endTreeNow, endings } from './end-trees.js';
-import { ignores, knowsOrigins, readTable, startOf } from './machine.js';
+import { followOnWindows, ignores, knowsOrigins, readTable, startOf } from './machine.js';
 import { Tree } from './tree.js';
 
 const builtin = (name) => process.getBuiltinModule(`node:${name}`);
-const SIGNALS = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129, SIGQUIT: 131 };
+const SIGNALS = SPEC.SIGNALS;
 const ERRORS = ['uncaughtException', 'unhandledRejection'];
 /** A second Ctrl+C sooner than this is still the first one: a flow in a flow hears one press more than once. */
-const TWICE = 500;
+const TWICE = SPEC.TWICE;
+const MAX_STARTS = 10_000;
 
 /**
  * What the copies of this package in one program share:
@@ -20,14 +22,24 @@ const TWICE = 500;
  * - `told`: which processes were told to end, by number and start.
  * - `groups`: every group that was made for a command.
  * - `starts`: which processes the commands were, for what they left behind.
+ * - `hurry`: becomes true when the grace is over at once (shared so a second SIGINT reaches active endChildren).
+ * - `maxGrace`: longest grace seen in this program, so settle() does not cut gracefulTimeout > 5 s short.
+ * - `rootArmed`: whether armRoot() has armed this program as the root owner of its children.
+ * - `rootLeaves`: whether armRoot({ leaves: true }) requires leaving on signals even if others listen.
  */
 const shared = (globalThis[Symbol.for('@fnet/ending')] ??= { ending: new Set(), listeners: new Set(), id: null });
 shared.told ??= new Set(); // Older copies do not know these
 shared.groups ??= new Set();
 shared.starts ??= new Set();
+shared.hurry ??= { now: false };
+shared.maxGrace ??= SPEC.GRACE;
+shared.rootArmed ??= false;
+shared.rootLeaves ??= false;
 
 const managers = new Set();
-const running = new Map(); // child process -> { grace, mark, blind, root, seen }
+const running = new Map(); // child process -> { grace, mark, blind, root, seen, starts }
+const ownChildren = new Set(); // non-detached node:child_process children seen via diagnostics_channel when armed
+const spawnMeta = new WeakMap(); // child process -> { detached }
 let lastGrace = GRACE; // for what the last command left behind
 let struck = 0; // when a command was last ended by a signal, and not by us
 let first = null; // the signal or error that ends the commands, while they end
@@ -38,8 +50,13 @@ let last = null; // by what
 let pressed = 0; // the last SIGINT
 let since = 0; // when the end began that is going on
 let asked = null; // a signal that came while the program was ending by itself
-let hurry = { now: false };
+let watchingSpawns = false;
 const cleanups = new Set();
+
+const recordGrace = (grace) => {
+  const n = Number(grace);
+  if (Number.isFinite(n) && n > shared.maxGrace) shared.maxGrace = n;
+};
 
 const report = (error) => {
   try {
@@ -56,27 +73,36 @@ export const newMark = () => builtin('crypto').randomBytes(12).toString('hex');
 const mark = () => (shared.id ??= newMark());
 
 /**
- * FNET_RUNS as a command inherits it: a mark for each program above, ours, and that of the step that starts it,
- * so that what one step left behind can be told from what another did.
+ * FNET_RUNS as a command inherits it: a mark for each program above, ours, and those of the enclosing steps,
+ * deduplicated in order so `meeting()`'s topmost id stays stable even after `armRoot()` stamps FNET_RUNS.
  */
 export function marks(step) {
   // Something is about to be started: from here on, and not only when it is followed, a signal finds us listening.
   listen();
-  if (running.size === 0) listenNoMore();
+  if (running.size === 0 && ownChildren.size === 0) listenNoMore();
   return line(step);
 }
-const line = (step) => [process.env.FNET_RUNS, mark(), step].filter(Boolean).join(':');
+const line = (step) => {
+  const existing = (process.env[SPEC.FNET_RUNS_ENV] || '').split(SPEC.FNET_RUNS_SEP).filter(Boolean);
+  const out = [...existing];
+  const mine = mark();
+  if (!out.includes(mine)) out.push(mine);
+  for (const one of Array.isArray(step) ? step : [step]) {
+    if (one && !out.includes(one)) out.push(one);
+  }
+  return out.join(SPEC.FNET_RUNS_SEP);
+};
 
 /** The environment for a command. Whoever starts a process and gives it to `follow` starts it with this. */
-export const childEnv = (env, step) => ({ ...process.env, ...env, FNET_RUNS: marks(step) });
+export const childEnv = (env, step) => ({ ...process.env, ...env, [SPEC.FNET_RUNS_ENV]: marks(step) });
 
 /**
  * The folder of a whole tree of programs, named by the mark of the topmost. It exists only while they end: each
  * writes its number in it, and those above leave what is below that number to it.
  */
 function meeting() {
-  const [topmost] = line().split(':');
-  return { folder: builtin('path').join(builtin('os').tmpdir(), `fnet-ending-${topmost}`), ours: topmost === shared.id };
+  const [topmost] = line().split(SPEC.FNET_RUNS_SEP);
+  return { folder: builtin('path').join(builtin('os').tmpdir(), `${SPEC.MEETING_PREFIX}${topmost}`), ours: topmost === shared.id };
 }
 
 function speak() {
@@ -134,7 +160,7 @@ async function endAll({ heard, signalled }) {
     const { exitCode, signalCode } = children.find((child) => child.pid === pid);
     return signalCode in SIGNALS || Object.values(SIGNALS).includes(exitCode);
   };
-  await endTree(treeOf(children, { starts: shared.starts, mark: mark(), whole: leaving && isProgram() }), { grace: graceOf(children), heard, told: shared.told, signalled, endedBySignal, speakers, hurry, blind: blind(children) });
+  await endTree(treeOf(children, { starts: shared.starts, mark: mark(), whole: leaving && isProgram() }), { grace: graceOf(children), heard, told: shared.told, signalled, endedBySignal, speakers, hurry: shared.hurry, blind: blind(children) });
 }
 const OURS = Symbol('a command that asks whether it may go on');
 
@@ -164,7 +190,7 @@ function begin(name, { heard = false, signalled = name in SIGNALS, leaves, end }
   since = Date.now();
   leaving = leaves;
   if (name !== 'end') ends += 1; // Its runs came to their own end
-  hurry = { now: false };
+  shared.hurry.now = false;
   const silent = speak();
   const ended = endAll({ heard, signalled }).catch(() => {});
   shared.ending.add(ended);
@@ -187,7 +213,7 @@ async function settle(ours) {
   await ours;
   if (leaving) {
     let late;
-    const enough = new Promise((resolve) => { late = setTimeout(resolve, GRACE + 2000, true); });
+    const enough = new Promise((resolve) => { late = setTimeout(resolve, Math.max(SPEC.GRACE, shared.maxGrace) + 2000, true); });
     if (first in SIGNALS) await Promise.race([pipelinesEnd(), enough]);
     while (shared.ending.size > 0) {
       const all = [...shared.ending];
@@ -198,7 +224,7 @@ async function settle(ours) {
   }
   shared.ending.delete(ours);
   // What the commands wrote last
-  await new Promise((resolve) => setTimeout(resolve, 50));
+  await new Promise((resolve) => setTimeout(resolve, SPEC.SETTLE_WAIT));
 }
 
 function onSignal(name) {
@@ -206,7 +232,7 @@ function onSignal(name) {
     if (first === 'end') asked ??= name;
     if (name !== 'SIGINT') return;
     const now = Date.now();
-    if (pressed > 0 && now - pressed >= TWICE) hurry.now = true;
+    if (pressed > 0 && now - pressed >= TWICE) shared.hurry.now = true;
     pressed ||= now;
     return;
   }
@@ -215,8 +241,8 @@ function onSignal(name) {
   if (name === 'SIGINT') pressed = Date.now();
   begin(name, {
     // A command that the same signal has just ended: it went to the whole group, and everybody has heard it.
-    heard: name === 'SIGINT' || Date.now() - struck < 200 ? name : false,
-    leaves: [...managers].some((manager) => manager.leaves) || !othersListen(name),
+    heard: name === 'SIGINT' || Date.now() - struck < SPEC.HEARD_WINDOW ? name : false,
+    leaves: shared.rootLeaves || [...managers].some((manager) => manager.leaves) || !othersListen(name),
     end: () => leaveBy(name),
   });
 }
@@ -258,8 +284,8 @@ function listen() {
 function listenNoMore({ at } = {}) {
   clearTimeout(notYet);
   const stop = () => {
-    if (running.size > 0 || endings.size > 0 || first !== null || !listening) return;
-    if (!nobodyIsLeft({ own: false })) {
+    if (running.size > 0 || ownChildren.size > 0 || endings.size > 0 || first !== null || !listening) return;
+    if (!nobodyIsLeft({ own: shared.rootArmed })) {
       stopIn(AGAIN);
       return;
     }
@@ -300,13 +326,17 @@ function lookAround() {
   lookIn(wait);
 }
 
+function rememberInto(set, some) {
+  for (const started of some) set.add(started);
+  for (const oldest of set) {
+    if (set.size <= MAX_STARTS) return;
+    set.delete(oldest);
+  }
+}
+
 /** Commands of which only what they left behind may still be there. */
 function remember(some) {
-  for (const started of some) shared.starts.add(started);
-  for (const oldest of shared.starts) {
-    if (shared.starts.size <= 10_000) return;
-    shared.starts.delete(oldest);
-  }
+  rememberInto(shared.starts, some);
 }
 
 let watchingExit = false;
@@ -317,12 +347,58 @@ let watchingExit = false;
  */
 const isProgram = () => builtin('worker_threads').isMainThread;
 
+function watchSpawns() {
+  if (watchingSpawns) return;
+  watchingSpawns = true;
+  try {
+    const dc = builtin('diagnostics_channel');
+    if (typeof dc?.tracingChannel !== 'function') return;
+    dc.tracingChannel('child_process.spawn').subscribe({
+      start(message) {
+        if (message?.process) spawnMeta.set(message.process, { detached: message.options?.detached === true });
+      },
+      end(message) {
+        const child = message?.process;
+        if (!child || spawnMeta.get(child)?.detached === true) return;
+        ownChildren.add(child);
+        done = false;
+        listen();
+        const doneOne = () => {
+          ownChildren.delete(child);
+          if (ownChildren.size === 0) listenNoMore();
+        };
+        child.once('exit', doneOne);
+        child.once('error', doneOne);
+      },
+    });
+  } catch {
+    // Runtime has no diagnostics_channel support
+  }
+}
+
+/**
+ * Arms this program as the root owner of everything it starts (G2).
+ * - Stamps `FNET_RUNS` idempotently so even bare children carry our mark.
+ * - Watches `exit` and `beforeExit` without installing signal handlers eagerly (so CPU-bound loops keep default Ctrl+C).
+ * - Subscribes to `node:diagnostics_channel` `tracingChannel('child_process.spawn')` so non-detached
+ *   `node:child_process` spawns turn signal listening on immediately and turn it off again once gone.
+ *   (`Bun.spawn`, `Bun.$`, and sync calls are caught on exit, not on an unheard signal.)
+ * - `leaves: true` is ONLY for `frun` and the CLIs; generated programs pass `leaves: false` so own code keeps its handlers.
+ */
+export function armRoot({ leaves = false } = {}) {
+  process.env[SPEC.FNET_RUNS_ENV] = line();
+  shared.rootArmed = true;
+  if (leaves) shared.rootLeaves = true;
+  watchExit();
+  watchSpawns();
+}
+
 let done = false; // it has ended, and nothing was started since
 
 /** There is nothing left to do: the end can be waited for, and a signal is heard meanwhile. */
 function onNothingLeft() {
   if (first !== null || done) return;
-  if (running.size > 0) return; // Somebody has just started something: we are asked again when that is over
+  if (running.size > 0 || ownChildren.size > 0) return; // Somebody has just started something: we are asked again when that is over
   if (nobodyIsLeft()) {
     done = true;
     return;
@@ -393,16 +469,21 @@ export function atEnd(clean) {
  *   left behind may still hold its output, and whoever reads that waits for it.
  * - `blind`: called when it has to end and the machine does not say what is below it.
  */
-export function follow(child, { grace = GRACE, mark: step = null, group = false, ours = false, hold = false, blind: onBlind } = {}) {
+export function follow(child, { grace = GRACE, mark: step = null, group = false, ours = false, hold = false, blind: onBlind, starts = null } = {}) {
   const release = () => forget(child);
   if (!child.pid) return release; // It did not start, and says so itself
   child[OURS] = ours;
   lastGrace = grace;
+  recordGrace(grace);
   done = false;
+  followOnWindows(child.pid);
   const root = rootOf(child, group);
-  running.set(child, { grace, mark: step, blind: onBlind, root, seen: knowsOrigins() ? new Tree({ roots: [root], allGroups: shared.groups }) : null });
+  running.set(child, { grace, mark: step, blind: onBlind, root, starts, seen: knowsOrigins() ? new Tree({ roots: [root], allGroups: shared.groups }) : null });
   if (group) shared.groups.add(child.pid);
-  if (root.started) remember([root.started]);
+  if (root.started) {
+    remember([root.started]);
+    if (starts) rememberInto(starts, [root.started]);
+  }
   if (knowsOrigins()) {
     wait = 20;
     lookIn(wait);
@@ -412,7 +493,7 @@ export function follow(child, { grace = GRACE, mark: step = null, group = false,
   child.once('exit', (code, signal) => {
     if (signal in SIGNALS || Object.values(SIGNALS).includes(code)) {
       struck = Date.now();
-      setTimeout(() => {}, 50); // The same signal may be on its way to us: a program with nothing left to do stays for it
+      setTimeout(() => {}, SPEC.SETTLE_WAIT); // The same signal may be on its way to us: a program with nothing left to do stays for it
     }
     if (!hold) release();
   });
@@ -420,8 +501,12 @@ export function follow(child, { grace = GRACE, mark: step = null, group = false,
 }
 
 function forget(child) {
-  const seen = running.get(child)?.seen;
-  if (seen) remember(seen.living);
+  const entry = running.get(child);
+  if (entry?.seen) {
+    remember(entry.seen.living);
+    if (entry.starts) rememberInto(entry.starts, entry.seen.starts);
+  }
+  ownChildren.delete(child);
   if (running.delete(child)) listenNoMore();
 }
 
@@ -429,20 +514,30 @@ function forget(child) {
  * Ends these children and everything below them. The rest of the program goes on.
  *
  * - `mark`: that of the step which started them: what it left behind ends, too.
- * - `silent`: false keeps the listeners of the children, for whoever asks `mayGoOn`.
+ * - `starts`: `started` timestamps of already-exited commands in this group (macOS SIP-hidden origins).
+ * - `silent`: false keeps the listeners of the children, for whoever asks `mayGoOn` or handles scope cancellation.
  */
-export async function endChildren(children, { grace = GRACE, mark: step = null, silent = true } = {}) {
+export async function endChildren(children, { grace = GRACE, mark: step = null, starts = [], silent = true } = {}) {
+  recordGrace(grace);
   if (silent) for (const child of children) child.removeAllListeners();
   watchExit();
   listen();
-  const ended = endTree(treeOf(children, { mark: step }), { grace, told: shared.told, speakers, hurry, blind: blind(children) });
+  const ended = endTree(treeOf(children, { mark: step, starts: [...starts] }), { grace, told: shared.told, speakers, hurry: shared.hurry, blind: blind(children) });
   // Told to end meanwhile, the program waits for these as well: their shells may be gone, and only this end
   // knows what was below them.
   const kept = ended.catch(() => {});
   shared.ending.add(kept);
   await ended.finally(() => {
     shared.ending.delete(kept);
-    for (const child of children) running.delete(child);
+    for (const child of children) {
+      const entry = running.get(child);
+      if (entry?.seen) {
+        remember(entry.seen.living);
+        if (entry.starts) rememberInto(entry.starts, entry.seen.starts);
+      }
+      running.delete(child);
+      ownChildren.delete(child);
+    }
     listenNoMore();
   });
 }

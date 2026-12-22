@@ -1,8 +1,9 @@
+import { SPEC } from './constants.js';
 import { endOnWindows, endOnWindowsNow, ignores, readTable, signal } from './machine.js';
 
 /** How long everything has, from the event on, before it is killed. */
-export const GRACE = 5000;
-const LOOK = 100;
+export const GRACE = SPEC.GRACE;
+const LOOK = SPEC.LOOK;
 const TABLE = Symbol('the next table');
 
 /** The trees that are ending, for a program that leaves in the middle of it. */
@@ -37,8 +38,8 @@ function* steps(tree, { grace = GRACE, heard = false, told, signalled = false, e
   const over = () => hurry.now === true || Date.now() - began >= grace;
   // One of ours was ended by the signal, and we have told nobody: it went to the whole group (`timeout`, a
   // service manager), and so everybody has heard it. It is ending them in this moment, so wait for a while.
-  for (let tries = 0; tries < 8 && signalled && !heard && running.length > 0; tries++) {
-    yield 10;
+  for (let tries = 0; tries < SPEC.HEARD_TRIES && signalled && !heard && running.length > 0; tries++) {
+    yield SPEC.HEARD_POLL;
     if (running.some(({ pid, group }) => !group && endedBySignal(pid))) heard = 'SIGTERM';
   }
   let table = yield TABLE;
@@ -76,9 +77,9 @@ function* steps(tree, { grace = GRACE, heard = false, told, signalled = false, e
     if (next) table = yield* look(tree, next); // Not known is not ended
   }
   // Their time is over: killed, and looked for again, for what was started meanwhile.
-  for (let looks = 0; looks < 50 && tree.pids.length > 0; looks++) {
+  for (let looks = 0; looks < SPEC.KILL_TRIES && tree.pids.length > 0; looks++) {
     tree.pids.forEach((pid) => signal(pid, 'SIGKILL'));
-    yield 5;
+    yield SPEC.KILL_POLL;
     const next = yield TABLE;
     if (next) yield* look(tree, next);
   }

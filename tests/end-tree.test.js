@@ -477,3 +477,145 @@ test.skipIf(process.platform !== 'win32')('Windows: the tree ends at once', asyn
   await Bun.sleep(300);
   expect(alive(child.pid)).toBe(false);
 }, 30_000);
+
+// ---- Proof cases for Design I (fnetai/cli#531) ----
+
+posix('Design I proofs (end-tree)', () => {
+  test('Bug A: a second SIGINT >= 500 ms hurries an already-running endChildren()', async () => {
+    const one = program('ignores');
+    const { left, ms, by } = await ends(
+      `const child = sh(${q(inAShell(one.command))});
+       follow(child, { grace: 8000 });
+       await sleep(900);
+       const stopping = endChildren([child], { grace: 8000, silent: false });
+       await sleep(100);
+       process.kill(process.pid, 'SIGINT');
+       await sleep(600);
+       process.kill(process.pid, 'SIGINT');
+       await stopping;`,
+      [one]
+    );
+    expect(left).toBe(0);
+    expect(by).toBe('SIGINT');
+    expect(ms).toBeLessThan(3000);
+  }, 30_000);
+
+  test('Bug B: settle() honors gracefulTimeout > 5 s without truncating at 7 s', async () => {
+    const one = program(7500);
+    const { left, ms, by } = await ends(
+      `const child = sh(${q(inAShell(one.command))});
+       follow(child, { grace: 9000 });
+       await sleep(900);
+       await endChildren([child], { grace: 9000, silent: false });`,
+      [one],
+      async (proc) => {
+        await Bun.sleep(100);
+        proc.kill('SIGTERM');
+      }
+    );
+    expect(left).toBe(0);
+    expect(by).toBe('SIGTERM');
+    expect(one.heard()).toContain('tidy');
+    expect(ms).toBeGreaterThanOrEqual(7000);
+  }, 30_000);
+
+  test('armRoot({ leaves: false }): keeps user SIGTERM handler, ends non-detached child on SIGTERM, and releases listener when child ends', async () => {
+    const one = program(300);
+    const file = path.join(dir, `arm-root-${++n}.mjs`);
+    fs.writeFileSync(file, `
+      import { spawn } from 'node:child_process';
+      import { armRoot, backend } from ${q(END_TREE)};
+      armRoot({ leaves: false });
+      const before = process.listenerCount('SIGINT');
+      const child = spawn('/bin/sh', ['-c', ${q(inAShell(one.command))}], { stdio: 'ignore' });
+      const during = process.listenerCount('SIGINT');
+      await new Promise((r) => child.on('exit', r));
+      await new Promise((r) => setTimeout(r, 350));
+      const after = process.listenerCount('SIGINT');
+      console.error(JSON.stringify({ before, during, after, backend: backend() }));
+    `);
+    const run = spawn(process.execPath, [file], { stdio: ['ignore', 'ignore', 'pipe'] });
+    let err = '';
+    run.stderr.on('data', (d) => { err += d; });
+    const code = await new Promise((r) => run.once('exit', (c, s) => r(s ?? c)));
+    expect(code).toBe(0);
+    const info = JSON.parse(err.trim().split('\n').pop());
+    expect(info.before).toBe(0);
+    expect(info.during).toBeGreaterThan(0);
+    expect(info.after).toBe(0);
+    expect(info.backend).toBe(process.platform === 'darwin' ? 'kernel' : 'proc');
+    expect(alive(one.pid())).toBe(false);
+  }, 30_000);
+
+  test('armRoot({ leaves: false }): bare node:child_process spawn with detached: true stays alive', async () => {
+    const one = program(300);
+    const file = path.join(dir, `arm-root-detached-${++n}.mjs`);
+    fs.writeFileSync(file, `
+      import { spawn } from 'node:child_process';
+      import { armRoot } from ${q(END_TREE)};
+      armRoot({ leaves: false });
+      const c = spawn('/bin/sh', ['-c', ${q(inAShell(one.command))}], { stdio: 'ignore', detached: true });
+      c.unref();
+      setTimeout(() => process.exit(0), 600);
+    `);
+    const run = spawn(process.execPath, [file], { stdio: 'ignore' });
+    await one.up();
+    await new Promise((r) => run.once('exit', r));
+    await Bun.sleep(200);
+    expect(alive(one.pid())).toBe(true);
+    try { process.kill(one.pid(), 'SIGKILL'); } catch {}
+  }, 30_000);
+
+  test('armRoot({ leaves: false }): preserves user SIGTERM handler', async () => {
+    const file = path.join(dir, `arm-root-own-handler-${++n}.mjs`);
+    fs.writeFileSync(file, `
+      import { armRoot } from ${q(END_TREE)};
+      armRoot({ leaves: false });
+      process.on('SIGTERM', () => { console.error('own-sigterm'); process.exit(42); });
+      setTimeout(() => process.exit(0), 5000);
+    `);
+    const run = spawn(process.execPath, [file], { stdio: ['ignore', 'ignore', 'pipe'] });
+    let err = '';
+    run.stderr.on('data', (d) => { err += d; });
+    await Bun.sleep(200);
+    run.kill('SIGTERM');
+    const code = await new Promise((r) => run.once('exit', (c, s) => r(s ?? c)));
+    expect(code).toBe(42);
+    expect(err.trim()).toBe('own-sigterm');
+  }, 30_000);
+
+  test('endChildren `starts` sweeps macOS SIP-hidden /bin/sleep left by an exited command', async () => {
+    const sleepCmd = systemSleep();
+    const { left } = await ends(
+      `const step = newMark();
+       const starts = new Set();
+       const c = sh(${q(sleepCmd.command)}, { step });
+       follow(c, { mark: step, starts });
+       await sleep(600);
+       await endChildren([], { mark: step, starts, silent: false });
+       there(${q(sleepCmd.said)});`,
+      [sleepCmd]
+    );
+    expect(left).toBe(0);
+  }, 30_000);
+
+  test('SPEC and backend() are exported and compiled --trim binary keeps native backend', async () => {
+    const out = path.join(dir, `trim-check-${++n}`);
+    const entry = path.join(dir, `trim-entry-${n}.mjs`);
+    fs.writeFileSync(entry, `
+      import { spawn } from 'node:child_process';
+      import { SPEC, backend, follow, endChildren } from ${q(END_TREE)};
+      const c = spawn('sleep', ['5'], { stdio: 'ignore' });
+      follow(c);
+      await endChildren([c], { grace: 500 });
+      console.log(JSON.stringify({ grace: SPEC.GRACE, backend: backend() }));
+    `);
+    const build = Bun.spawnSync([process.execPath, 'build', '--compile', '--trim', entry, '--outfile', out]);
+    expect(build.exitCode).toBe(0);
+    const run = Bun.spawnSync([out]);
+    expect(run.exitCode).toBe(0);
+    const parsed = JSON.parse(run.stdout.toString().trim());
+    expect(parsed.grace).toBe(5000);
+    expect(parsed.backend).toBe(process.platform === 'darwin' ? 'kernel' : 'proc');
+  }, 60_000);
+});
