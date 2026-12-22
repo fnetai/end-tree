@@ -14,7 +14,9 @@ import { carriers } from './machine.js';
 export class Tree {
   #members = new Map(); // pid -> started, so that a number used again is another process
   #above = new Map(); // who was the parent when it was first seen: the system forgets that when the parent ends
-  #starts = new Set(); // `started` of all that ever belonged to it
+  #starts = new Set(); // `started` of all who belong to it, and of those who have just ended
+  #kept; // those of them that stay: of the commands
+  #gone = new Set();
   #mark;
   #groups;
   #allGroups;
@@ -31,6 +33,7 @@ export class Tree {
     this.#groups = new Set(roots.filter((root) => root.group).map((root) => root.pid));
     this.#allGroups = allGroups;
     for (const started of [...starts, ...roots.map((root) => root.started)]) if (started) this.#starts.add(started);
+    this.#kept = new Set(this.#starts);
   }
 
   #add(pid, one) {
@@ -66,17 +69,29 @@ export class Tree {
         grew = true;
       }
     }
+    // Who was gone at the last look as well has nobody left that we do not know: a dev server that starts
+    // something every second would else be remembered for ever.
+    const living = new Set(this.#members.values());
+    const gone = new Set([...this.#starts].filter((one) => !living.has(one) && !this.#kept.has(one)));
+    for (const one of gone) if (this.#gone.has(one)) this.#starts.delete(one);
+    const lines = new Set(this.pids.flatMap((pid) => this.#line(pid)));
+    for (const pid of this.#above.keys()) if (!lines.has(pid)) this.#above.delete(pid);
+    this.#gone = gone;
   }
 
   /** Is it one of `pids`, or was it started below one of them? */
   isBelow(pid, pids) {
-    // Numbers are used again, so the line of parents could close to a ring.
-    let left = this.#above.size + 1;
-    for (let at = pid; at !== undefined && left > 0; at = this.#above.get(at), left--) if (pids.has(at)) return true;
-    return false;
+    return this.#line(pid).some((one) => pids.has(one));
   }
 
-  /** `started` of all that ever belonged to it. */
+  /** The process and who is above it. Numbers are used again, so the line could close to a ring. */
+  #line(pid) {
+    const line = [];
+    for (let at = pid; at !== undefined && line.length <= this.#above.size; at = this.#above.get(at)) line.push(at);
+    return line;
+  }
+
+  /** `started` of all who belong to it, and of those who have just ended. */
   get starts() {
     return this.#starts;
   }

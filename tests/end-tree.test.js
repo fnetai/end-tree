@@ -319,6 +319,25 @@ describe('a tree', () => {
     expect(new Tree({ roots: [command] }).update(table({ 1001: [1, 'other', '1'] }))).toBeUndefined();
   });
 
+  test('forgets who has ended, but not at once: who it started may be seen only now', () => {
+    const tree = new Tree({ roots: [command] });
+    tree.update(table({ 1001: [process.pid, 'c', 'me'], 1002: [1001, 'x', 'c'] }));
+    tree.update(table({ 1001: [process.pid, 'c', 'me'] }));
+    expect([...tree.starts].sort()).toEqual(['c', 'x']);
+    tree.update(table({ 1001: [process.pid, 'c', 'me'], 1003: [1, 'y', 'x'] }));
+    expect([...tree.starts].sort()).toEqual(['c', 'y']);
+    expect(tree.pids.sort()).toEqual([1001, 1003]);
+    // 1002 has ended, but it is still between the two.
+    expect([tree.isBelow(1003, new Set([1001])), tree.isBelow(1001, new Set([1003]))]).toEqual([false, false]);
+  });
+
+  test('knows who was above one whose parent has ended', () => {
+    const tree = new Tree({ roots: [command] });
+    tree.update(table({ 1001: [process.pid, 'c', 'me'], 1002: [1001, 'x', 'c'], 1003: [1002, 'y', 'x'] }));
+    for (let i = 0; i < 3; i++) tree.update(table({ 1001: [process.pid, 'c', 'me'], 1003: [1, 'y', 'x'] }));
+    expect(tree.isBelow(1003, new Set([1001]))).toBe(true);
+  });
+
   test('takes who was started by one that has ended, but not who has left our groups', () => {
     const tree = new Tree({ roots: [command] });
     tree.update(table({ 1003: [1, 'y', 'c'], 1004: [1, 'z', 'c', 1004], 1005: [1003, 'w', 'y', 1005] }));
