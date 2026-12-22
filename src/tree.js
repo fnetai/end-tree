@@ -70,8 +70,20 @@ export class Tree {
 
   /** Is it one of `pids`, or was it started below one of them? */
   isBelow(pid, pids) {
-    for (let at = pid; at !== undefined; at = this.#above.get(at)) if (pids.has(at)) return true;
+    // Numbers are used again, so the line of parents could close to a ring.
+    let left = this.#above.size + 1;
+    for (let at = pid; at !== undefined && left > 0; at = this.#above.get(at), left--) if (pids.has(at)) return true;
     return false;
+  }
+
+  /** `started` of all that ever belonged to it. */
+  get starts() {
+    return this.#starts;
+  }
+
+  /** `started` of those that are there. */
+  get living() {
+    return this.#members.values();
   }
 
   isRoot(pid) {

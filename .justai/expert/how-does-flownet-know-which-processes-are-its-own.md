@@ -67,8 +67,10 @@ can be ended and what another left stays.
   run and in groups made for its commands. A daemon that a command starts with a session of its own, and
   whose parent has ended, lives on.
 
-One gap is known on macOS: `(/bin/sleep 60 &)` in a command. The shell between has ended before anybody
-looked, and the sleep hides its mark. A program that you installed shows it and is found.
+On macOS the second way needs the chain of who started whom, so while commands run their trees are looked at:
+20 milliseconds after one starts, and more and more seldom, down to once a second. One gap stays: a program of
+the system behind a shell that lived for a moment only, `(/bin/sleep 60 &)`. Nobody saw the shell, and the sleep
+hides its mark. A program that you installed shows it and is found.
 
 ## No `ps`
 
