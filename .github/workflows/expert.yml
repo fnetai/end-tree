@@ -1,0 +1,21 @@
+name: expert
+
+# Syncs .justai/ and the declared sources into justai expert, dataset `flownet`.
+# Only a push to main and a manual run. No pull_request trigger: this repo is public, and a
+# workflow that runs on a stranger's pull request is how a secret leaves a repo.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: fnetai/expert-sync/.github/actions/sync@main
+        with:
+          api-key: ${{ secrets.EXPERT_API_KEY }}

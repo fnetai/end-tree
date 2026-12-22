@@ -1,0 +1,25 @@
+name: end-tree
+description: Ends a process and everything below it, in order.
+
+ai::name: "@fnet/end-tree"
+s::repo.url: https://github.com/fnetai/end-tree.git
+
+features:
+  s::runtime.type: bun
+  dts: true
+  app: false
+  cli: false
+
+commands:
+  test:
+    description: Run the tests on this machine
+    steps:
+      - bun test tests
+  test-linux:
+    description: Run the tests on Linux, in an image that has no `ps`
+    steps:
+      - tar -cf - src tests | docker run --rm -i --init oven/bun:1.5.0 bash -c 'mkdir /w && cd /w && tar -xf - && bun test tests < /dev/null'
+  node-deploy:
+    description: Publish to npm
+    steps:
+      - fnode deploy

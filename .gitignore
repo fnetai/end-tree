@@ -1,0 +1,9 @@
+.DS_Store
+.workspace
+.fnet
+.out
+.package
+.npmrc
+.vscode
+__pycache__
+.claude/settings.json
