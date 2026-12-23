@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 
+const isWin = process.platform === 'win32';
 const DIST_ESM = path.resolve(import.meta.dir, '..', '.workspace', 'dist', 'default', 'esm', 'index.js');
 
 function runScript(code, { timeoutMs = 15_000, onSpawn } = {}) {
@@ -45,7 +46,7 @@ describe('end-tree leave(code)', () => {
     expect(res.signal).toBeNull();
   }, 20_000);
 
-  test('signal arriving during the 200ms flush window upgrades exit to signal', async () => {
+  test.skipIf(isWin)('signal arriving during the 200ms flush window upgrades exit to signal', async () => {
     let childRef;
     const res = await runScript(`
       import { leave } from ${JSON.stringify(DIST_ESM)};
@@ -64,7 +65,7 @@ describe('end-tree leave(code)', () => {
     expect(res.signal).toBe('SIGTERM');
   }, 20_000);
 
-  test('staying program with own SIGTERM listener rejects leave() instead of hanging', async () => {
+  test.skipIf(isWin)('staying program with own SIGTERM listener rejects leave() instead of hanging', async () => {
     let childRef;
     const res = await runScript(`
       import { follow, leave } from ${JSON.stringify(DIST_ESM)};
@@ -109,7 +110,7 @@ describe('end-tree leave(code)', () => {
     expect(res.signal).toBeNull();
   }, 20_000);
 
-  test('stubborn child ignoring SIGTERM finishes in ONE grace, not two', async () => {
+  test.skipIf(isWin)('stubborn child ignoring SIGTERM finishes in ONE grace, not two', async () => {
     const grace = 600;
     const res = await runScript(`
       import { follow, leave } from ${JSON.stringify(DIST_ESM)};
@@ -127,6 +128,55 @@ describe('end-tree leave(code)', () => {
     expect(match).not.toBeNull();
     expect(res.ms).toBeLessThan(grace + 1400);
   }, 20_000);
+
+  test.skipIf(!isWin)('leave(code) terminates a followed child and its orphan grandchild via Windows Job Object', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'et-leave-win-'));
+    const ready = path.join(tmpDir, 'ready.pid');
+    const worker = path.join(tmpDir, 'worker.mjs');
+    fs.writeFileSync(worker, `
+      import fs from 'node:fs';
+      fs.writeFileSync(${JSON.stringify(ready)}, String(process.pid));
+      setTimeout(() => {}, 30000);
+    `);
+    try {
+      const res = await runScript(`
+        import fs from 'node:fs';
+        import { spawn } from 'node:child_process';
+        import { follow, leave } from ${JSON.stringify(DIST_ESM)};
+        const c = spawn('cmd.exe', ['/c', 'start', '""', '/B', process.execPath, ${JSON.stringify(worker)}], {
+          stdio: 'ignore',
+          windowsHide: true,
+        });
+        follow(c, {});
+        const deadline = Date.now() + 5000;
+        while (!fs.existsSync(${JSON.stringify(ready)}) && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        leave(4);
+      `, { timeoutMs: 15_000 });
+      expect(res.code).toBe(4);
+      expect(fs.existsSync(ready)).toBe(true);
+      const wPid = Number(fs.readFileSync(ready, 'utf8').trim());
+      expect(wPid).toBeGreaterThan(0);
+      let alive = true;
+      for (let i = 0; i < 40; i++) {
+        try {
+          process.kill(wPid, 0);
+          await new Promise((r) => setTimeout(r, 50));
+        } catch (e) {
+          if (e?.code === 'EPERM') {
+            await new Promise((r) => setTimeout(r, 50));
+          } else {
+            alive = false;
+            break;
+          }
+        }
+      }
+      expect(alive).toBe(false);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }, 25_000);
 
   test('second copy of end-tree sees shared.exiting immediately and parks in mayGoOn()', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'et-two-copies-'));
