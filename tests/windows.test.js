@@ -74,6 +74,10 @@ describe.skipIf(!isWin)('end-tree Windows Job Objects (#527)', () => {
       await Promise.all(waiters);
     }
     const afterHandles = handleCount();
+    const pruneDeadline = Date.now() + 1000;
+    while (windowsJobStats().kept > 0 && Date.now() < pruneDeadline) {
+      await Bun.sleep(25);
+    }
     expect(windowsJobStats()).toEqual({ active: 0, kept: 0 });
     expect(afterHandles - beforeHandles).toBeLessThan(64);
   }, 180_000);
@@ -88,10 +92,12 @@ describe.skipIf(!isWin)('end-tree Windows Job Objects (#527)', () => {
       setTimeout(() => process.exit(0), 600);
     `);
     const c = spawn('cmd.exe', ['/c', 'start', '""', '/B', process.execPath, worker], { stdio: 'ignore', windowsHide: true });
+    // Register exit listener BEFORE awaiting ready so a fast cmd.exe exit is never missed.
+    const cExit = new Promise((r) => c.once('exit', r));
     follow(c, {});
     const wPid = Number(await waitForFile(ready));
     started.add(wPid);
-    await new Promise((r) => c.once('exit', r));
+    await cExit;
     await Bun.sleep(100);
     expect(windowsJobStats().kept).toBeGreaterThanOrEqual(1);
     const deadline = Date.now() + 5000;
@@ -142,6 +148,7 @@ describe.skipIf(!isWin)('end-tree Windows Job Objects (#527)', () => {
     for (const mode of ['normal', 'killed']) {
       const ready = path.join(dir, `orphan-${mode}.ready`);
       const flowDone = path.join(dir, `orphan-${mode}.mid`);
+      const goExit = path.join(dir, `orphan-${mode}.go`);
       const worker = path.join(dir, `orphan-worker-${mode}.mjs`);
       const rootScript = path.join(dir, `orphan-root-${mode}.mjs`);
       fs.writeFileSync(worker, `
@@ -155,22 +162,28 @@ describe.skipIf(!isWin)('end-tree Windows Job Objects (#527)', () => {
         import { armRoot, follow } from ${q(END_TREE)};
         armRoot({ leaves: false });
         const c = spawn('cmd.exe', ['/c', 'start', '""', '/B', ${q(process.execPath)}, ${q(worker)}], { stdio: 'ignore', windowsHide: true });
+        const cExit = new Promise((r) => c.once('exit', r));
         follow(c, {});
-        await new Promise((r) => c.once('exit', r));
+        await cExit;
         await Bun.sleep(500);
         fs.writeFileSync(${q(flowDone)}, 'mid');
-        ${mode === 'normal' ? 'process.exit(0);' : 'await Bun.sleep(20000);'}
+        ${mode === 'normal'
+          ? `while (!fs.existsSync(${q(goExit)})) await Bun.sleep(25); process.exit(0);`
+          : 'await Bun.sleep(20000);'}
       `);
       const root = spawn(process.execPath, [rootScript], { stdio: 'ignore' });
+      const rootExit = new Promise((r) => root.once('exit', r));
       const wPid = Number(await waitForFile(ready));
       started.add(wPid);
       await waitForFile(flowDone);
       // Still alive while root runs!
       expect(alive(wPid)).toBe(true);
-      if (mode === 'killed') {
+      if (mode === 'normal') {
+        fs.writeFileSync(goExit, 'go');
+      } else {
         spawnSync('taskkill', ['/PID', String(root.pid), '/F'], { stdio: 'ignore' });
       }
-      await new Promise((r) => root.once('exit', r));
+      await rootExit;
       await Bun.sleep(300);
       expect(alive(wPid)).toBe(false);
     }
