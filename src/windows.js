@@ -113,14 +113,17 @@ export function hasWindowsConsole() {
  * Pure BFS descendant filter using parent PID and process creation time (`FILETIME`).
  * Prevents pulling an unrelated process into our Job Object after Windows reuses a PID:
  * a candidate child is accepted ONLY if both its own and its parent's creation times are
- * readable (`!== null`) and `kid.createdAt >= parentCreatedAt`, at every level of the walk.
+ * readable (`!== null`), `kid.createdAt >= parentCreatedAt`, and (when `snapshotAt` is
+ * provided) `kid.createdAt <= snapshotAt` so a younger PID-reused stranger created between
+ * the snapshot and handle open is rejected too.
  *
  * @param {number} rootPid
  * @param {bigint | null} rootCreatedAt
  * @param {Array<{ pid: number, ppid: number, createdAt: bigint | null }>} entries
+ * @param {bigint | null} [snapshotAt]
  * @returns {number[]}
  */
-export function selectDescendants(rootPid, rootCreatedAt, entries) {
+export function selectDescendants(rootPid, rootCreatedAt, entries, snapshotAt = null) {
   if (rootCreatedAt === null || rootCreatedAt === undefined) return [];
   const childrenByParent = new Map();
   for (const entry of entries) {
@@ -144,6 +147,7 @@ export function selectDescendants(rootPid, rootCreatedAt, entries) {
       if (seen.has(kid.pid)) continue;
       if (kid.createdAt === null || kid.createdAt === undefined) continue;
       if (kid.createdAt < parent.createdAt) continue;
+      if (snapshotAt !== null && snapshotAt !== undefined && kid.createdAt > snapshotAt) continue;
       seen.add(kid.pid);
       selected.push(kid.pid);
       queue.push({ pid: kid.pid, createdAt: kid.createdAt });
@@ -152,19 +156,13 @@ export function selectDescendants(rootPid, rootCreatedAt, entries) {
   return selected;
 }
 
-function readCreatedAt(api, pid) {
-  const h = api.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-  if (!isValidHandle(h)) return null;
-  try {
-    const c = new Uint8Array(8);
-    const e = new Uint8Array(8);
-    const k = new Uint8Array(8);
-    const u = new Uint8Array(8);
-    if (api.GetProcessTimes(h, c, e, k, u) === 0) return null;
-    return new DataView(c.buffer).getBigUint64(0, true);
-  } finally {
-    api.CloseHandle(h);
-  }
+function readCreatedAtHandle(api, h) {
+  const c = new Uint8Array(8);
+  const e = new Uint8Array(8);
+  const k = new Uint8Array(8);
+  const u = new Uint8Array(8);
+  if (api.GetProcessTimes(h, c, e, k, u) === 0) return null;
+  return new DataView(c.buffer).getBigUint64(0, true);
 }
 
 function queryJobPids(api, job) {
@@ -223,7 +221,14 @@ function assignDescendantsViaToolhelp(api, job, rootPid, rootCreatedAt) {
   if (rootCreatedAt === null || rootCreatedAt === undefined) return 0;
   const snap = api.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
   if (!isValidHandle(snap)) return 0;
-  const raw = [];
+  // Capture upper bound immediately after snapshot so a younger PID-reused stranger created
+  // between the snapshot and OpenProcess cannot pass `parent <= kid <= snapshot`.
+  const snapshotAt = currentWindowsFiletime();
+  if (snapshotAt === null) {
+    api.CloseHandle(snap);
+    return 0;
+  }
+  const byParent = new Map();
   try {
     // PROCESSENTRY32W on 64-bit Windows (ARM64 and x64): 568 bytes,
     // th32ProcessID @ 8, th32ParentProcessID @ 32.
@@ -234,22 +239,56 @@ function assignDescendantsViaToolhelp(api, job, rootPid, rootCreatedAt) {
     while (ok !== 0) {
       const pid = view.getUint32(8, true);
       const ppid = view.getUint32(32, true);
-      if (pid > 0 && ppid > 0) raw.push({ pid, ppid });
+      if (pid > 0 && ppid > 0) {
+        let list = byParent.get(ppid);
+        if (!list) {
+          list = [];
+          byParent.set(ppid, list);
+        }
+        list.push(pid);
+      }
       view.setUint32(0, 568, true);
       ok = api.Process32NextW(snap, entry);
     }
   } finally {
     api.CloseHandle(snap);
   }
-  const entries = raw.map(({ pid, ppid }) => ({ pid, ppid, createdAt: readCreatedAt(api, pid) }));
-  const descendants = selectDescendants(rootPid, rootCreatedAt, entries);
-  let assignedCount = 0;
-  for (const kid of descendants) {
-    const h = api.OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, kid);
-    if (isValidHandle(h)) {
-      if (api.AssignProcessToJobObject(job, h) !== 0) assignedCount += 1;
-      api.CloseHandle(h);
+  // Collect only snapshot-reachable candidates, then read creation time and assign through
+  // the exact same open handle so nothing can change between verification and assignment.
+  const candidates = [];
+  const visited = new Set([rootPid]);
+  const queue = [rootPid];
+  while (queue.length > 0) {
+    const ppid = queue.shift();
+    const kids = byParent.get(ppid);
+    if (!kids) continue;
+    for (const pid of kids) {
+      if (visited.has(pid)) continue;
+      visited.add(pid);
+      candidates.push({ pid, ppid });
+      queue.push(pid);
     }
+  }
+  const handles = new Map();
+  const entries = [];
+  let assignedCount = 0;
+  try {
+    for (const { pid, ppid } of candidates) {
+      const h = api.OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+      if (!isValidHandle(h)) continue;
+      const createdAt = readCreatedAtHandle(api, h);
+      handles.set(pid, h);
+      entries.push({ pid, ppid, createdAt });
+    }
+    const descendants = selectDescendants(rootPid, rootCreatedAt, entries, snapshotAt);
+    for (const kid of descendants) {
+      const h = handles.get(kid);
+      if (h !== undefined && api.AssignProcessToJobObject(job, h) !== 0) {
+        assignedCount += 1;
+      }
+    }
+  } finally {
+    for (const h of handles.values()) api.CloseHandle(h);
   }
   return assignedCount;
 }
@@ -364,13 +403,8 @@ export function followOnWindows(pid, marks = null, spawnedAt = null) {
   let rootCreatedAt = spawnedAt;
   const proc = api.OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
   if (isValidHandle(proc)) {
-    const c = new Uint8Array(8);
-    const e = new Uint8Array(8);
-    const k = new Uint8Array(8);
-    const u = new Uint8Array(8);
-    if (api.GetProcessTimes(proc, c, e, k, u) !== 0) {
-      rootCreatedAt = new DataView(c.buffer).getBigUint64(0, true);
-    }
+    const ts = readCreatedAtHandle(api, proc);
+    if (ts !== null) rootCreatedAt = ts;
     assigned = api.AssignProcessToJobObject(job, proc);
     api.CloseHandle(proc);
   }
