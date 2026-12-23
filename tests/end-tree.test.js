@@ -873,7 +873,9 @@ finally:
     expect(fs.existsSync(outFile)).toBe(true);
     expect(fs.readFileSync(outFile, 'utf8')).toBe('finally\n');
   }, 15_000);
+});
 
+describe('Windows descendant filter (#527)', () => {
   test('selectDescendants rejects PID-reused strangers and unreadable creation times across all BFS levels', async () => {
     const { selectDescendants } = await import(END_TREE);
     const entries = [
