@@ -31,6 +31,7 @@ const MAX_STARTS = 10_000;
  * - `maxGrace`: longest grace seen in this program, so settle() does not cut gracefulTimeout > 5 s short.
  * - `rootArmed`: whether armRoot() has armed this program as the root owner of its children.
  * - `rootLeaves`: whether armRoot({ leaves: true }) requires leaving on signals even if others listen.
+ * - `exiting`: true once `leave(code)` has begun exiting the program (seen by every copy of this package).
  */
 const shared = (globalThis[Symbol.for('@fnet/ending')] ??= { ending: new Set(), listeners: new Set(), id: null });
 shared.told ??= new Set(); // Older copies do not know these
@@ -40,6 +41,7 @@ shared.hurry ??= { now: false };
 shared.maxGrace ??= SPEC.GRACE;
 shared.rootArmed ??= false;
 shared.rootLeaves ??= false;
+shared.exiting ??= false;
 
 const managers = new Set();
 const running = new Map(); // child process -> { grace, mark, blind, root, seen, starts }
@@ -247,7 +249,7 @@ async function settle(ours) {
 
 function onSignal(name) {
   if (first !== null) {
-    if (first === 'end') asked ??= name;
+    if (first === 'end' || first === 'exit') asked ??= name;
     // M3b: CTRL_BREAK after Ctrl+C means "hurry now" on Windows (GitHub Actions sends Ctrl+C then Ctrl+Break).
     // For a duplicate standalone SIGBREAK, apply TWICE so a nested echo within 500 ms does not hurry.
     if (isWin() && name === 'SIGBREAK') {
@@ -613,6 +615,40 @@ export function guardNoMore(manager) {
   for (const kind of ERRORS) process.off(kind, errorListeners[kind]);
 }
 
+/**
+ * Begins leaving the program with exit code `code` (e.g. `exit:` in a flow).
+ * - The first caller wins; later `leave()` calls park (or fail if a staying signal won first).
+ * - Sets `shared.exiting = true` so every copy of `@fnet/end-tree` in the program holds/parks.
+ * - Ends all processes in order via `begin('exit', ...)`, waits 200 ms for output flushing, then
+ *   exits by `asked` (if a signal arrived before or during the 200 ms) or by `code`.
+ */
+export async function leave(code = 0) {
+  if (shared.exiting) {
+    return new Promise(() => {});
+  }
+  if (first !== null) {
+    if (leaving && first !== 'end') return new Promise(() => {});
+    await over;
+    if (shared.exiting) return new Promise(() => {});
+    throw Object.assign(new Error(`The run was ended by ${last}.`), { code: signalCodeOf(last) });
+  }
+  listen();
+  shared.exiting = true;
+  process.exitCode = code;
+  begin('exit', {
+    heard: false,
+    signalled: false,
+    leaves: true,
+    end: () => {
+      setTimeout(() => {
+        if (asked) leaveBy(asked);
+        else process.exit(code);
+      }, 200);
+    },
+  });
+  return new Promise(() => {});
+}
+
 /** One run of something that starts commands, from its first to its last. `fail` makes the error of a run that was ended. */
 export class Run {
   #began = ends;
@@ -629,7 +665,7 @@ export class Run {
 
   /** Is `mayGoOn` to be asked? Asking costs a turn, and what starts side by side would start in another order. */
   get isHeld() {
-    return first !== null || this.isOver;
+    return first !== null || this.isOver || shared.exiting;
   }
 
   /**
@@ -637,14 +673,17 @@ export class Run {
    * to end: never, if the program ends as well, and with an error, if the program stays.
    */
   async mayGoOn(how) {
+    if (shared.exiting) await new Promise(() => {});
     // A command that ended by the signal of a Ctrl+C is often heard before the Ctrl+C itself.
     const bySignal = how && isSignalExit(how.code, how.signal);
     if (bySignal && first === null) await new Promise((resolve) => setTimeout(resolve, 50));
+    if (shared.exiting) await new Promise(() => {});
     if (first !== null) {
       // Nothing starts any more in a program that is leaving, also not a run that begins only now.
       if (leaving && first !== 'end') await new Promise(() => {});
       await over;
     }
+    if (shared.exiting) await new Promise(() => {});
     if (this.isOver) throw this.#fail(`The run was ended by ${last}.`, signalCodeOf(last));
   }
 }
