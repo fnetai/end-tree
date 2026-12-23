@@ -726,7 +726,7 @@ posix('Design I proofs (end-tree)', () => {
     });
   }, 30_000);
 
-  test('SIGINT to our pid without a terminal sends SIGTERM to children cleanly and exits SIGINT (#1175 B)', async () => {
+  test('SIGINT to our pid without a terminal sends SIGTERM to children cleanly and exits SIGINT', async () => {
     const one = program(200);
     const { by, ms, left } = await ends(
       `follow(sh(${q(inAShell(one.command))}), {});`,
@@ -737,13 +737,35 @@ posix('Design I proofs (end-tree)', () => {
     expect(ms).toBeLessThan(2000);
   }, 15_000);
 
-  test('SIGINT to our group without a terminal (timeout -s INT) preserves SIGINT delivery (#1175 B)', async () => {
+  test('SIGINT to our group without a terminal (timeout -s INT) preserves SIGINT clean end', async () => {
     const one = program(200);
     const { by, left } = await ends(
       `follow(sh(${q(inAShell(one.command))}), {});`,
       [one],
       (child) => process.kill(-child.pid, 'SIGINT')
     );
-    expect({ by, left }).toEqual({ by: 'SIGINT', left: 0 });
+    expect({ by, left, heard: one.heard() }).toEqual({ by: 'SIGINT', left: 0, heard: ['INT', 'tidy'] });
+  }, 15_000);
+
+  test('SIGINT to our pid without a terminal sends SIGINT to a leaf child catching only SIGINT', async () => {
+    const pyScript = path.join(dir, `catch-int-only-${++n}.py`);
+    const outFile = path.join(dir, `catch-int-only-${n}.out`);
+    fs.writeFileSync(pyScript, `
+import sys, time
+try:
+    sys.stderr.write("ready\\n"); sys.stderr.flush()
+    time.sleep(20)
+finally:
+    open(${JSON.stringify(outFile)}, "w").write("finally\\n")
+`);
+    const { by, ms } = await ends(
+      `follow(spawn('python3', [${q(pyScript)}], { stdio: 'ignore' }), {});`,
+      [],
+      (child) => child.kill('SIGINT')
+    );
+    expect(by).toBe('SIGINT');
+    expect(ms).toBeLessThan(2000);
+    expect(fs.existsSync(outFile)).toBe(true);
+    expect(fs.readFileSync(outFile, 'utf8')).toBe('finally\n');
   }, 15_000);
 });

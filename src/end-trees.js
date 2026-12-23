@@ -1,5 +1,5 @@
 import { SPEC } from './constants.js';
-import { endOnWindows, endOnWindowsNow, ignores, readTable, signal } from './machine.js';
+import { catches, endOnWindows, endOnWindowsNow, ignores, readTable, signal } from './machine.js';
 
 /** How long everything has, from the event on, before it is killed. */
 export const GRACE = SPEC.GRACE;
@@ -48,9 +48,15 @@ function* steps(tree, { grace = GRACE, heard = false, told, signalled = false, s
     yield* endWithoutTable(roots, { over, heard });
     return;
   }
+  const hasChildInTree = (pid) => tree.pids.some((other) => other !== pid && table.get(other)?.parent === pid);
   const tell = (pid) => {
     const who = `${pid} ${table.get(pid).started}`;
-    if (!told.has(who)) signal(pid, 'SIGTERM');
+    if (!told.has(who)) {
+      // On an unheard SIGINT, a leaf catching only SIGINT (e.g. default Python handler) must receive SIGINT
+      // instead of SIGTERM so its cleanup runs; shells with children still get SIGTERM.
+      const useSigint = signalName === 'SIGINT' && !heard && catches(pid, 2) === true && catches(pid, 15) === false && !hasChildInTree(pid);
+      signal(pid, useSigint ? 'SIGINT' : 'SIGTERM');
+    }
     told.add(who);
   };
   // The tree is read before anybody is told, while the parents that lead to it are there.

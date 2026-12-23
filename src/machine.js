@@ -84,7 +84,7 @@ export function carriers(pids, mark) {
 /** Does macOS hide the environment of this process? Unsure is no. */
 export const hides = (pid) => knowsOrigins() && mac().start(pid)?.includes('PATH=') === false;
 
-/** Does this process lead the foreground process group of its controlling terminal? Null when unreadable. */
+/** Does this process sit in the foreground process group of its controlling terminal? Null when unreadable. */
 export function isForeground() {
   if (process.platform === 'win32') return null;
   if (process.platform === 'linux') {
@@ -95,14 +95,27 @@ export function isForeground() {
   if (process.platform === 'darwin' && mac()) return mac().isForeground();
   return fgFromPs();
 }
-export function ignores(pid, number) {
-  if (process.platform === 'darwin') return mac()?.ignores(pid, number) ?? null;
+function procSignalMask(pid, key, number) {
   try {
-    const ignored = /^SigIgn:\s*([0-9a-f]+)$/m.exec(builtin('node:fs').readFileSync(`/proc/${pid}/status`, 'utf8'));
-    return ignored ? (Number.parseInt(ignored[1].at(-1), 16) & (1 << (number - 1))) !== 0 : null;
+    const match = new RegExp(`^${key}:\\s*([0-9a-f]+)$`, 'm').exec(builtin('node:fs').readFileSync(`/proc/${pid}/status`, 'utf8'));
+    if (!match) return null;
+    const mask = BigInt(`0x${match[1]}`);
+    return (mask & (1n << BigInt(number - 1))) !== 0n;
   } catch {
     return null;
   }
+}
+
+/** Does it ignore this signal, by its number (SIGHUP 1, SIGINT 2, SIGTERM 15)? Null where the machine does not say. */
+export function ignores(pid, number) {
+  if (process.platform === 'darwin') return mac()?.ignores(pid, number) ?? null;
+  return procSignalMask(pid, 'SigIgn', number);
+}
+
+/** Does it catch this signal, by its number (SIGINT 2, SIGTERM 15)? Null where the machine does not say. */
+export function catches(pid, number) {
+  if (process.platform === 'darwin') return mac()?.catches(pid, number) ?? null;
+  return procSignalMask(pid, 'SigCgt', number);
 }
 
 /** Sends a signal, and says whether the process is there. */
@@ -247,6 +260,10 @@ function openKernel(dlopen) {
     ignores(pid, number) {
       if (ask([1, 14, 1, pid], about) !== 648) return null; // CTL_KERN, KERN_PROC, KERN_PROC_PID
       return (about.getUint32(232, true) & (1 << (number - 1))) !== 0; // kp_proc.p_sigignore
+    },
+    catches(pid, number) {
+      if (ask([1, 14, 1, pid], about) !== 648) return null; // CTL_KERN, KERN_PROC, KERN_PROC_PID
+      return (about.getUint32(236, true) & (1 << (number - 1))) !== 0; // kp_proc.p_sigcatch
     },
     isForeground() {
       if (symbols.proc_pidinfo(process.pid, 3, 0, bsd.buffer, 136) !== 136) return null; // PROC_PIDTBSDINFO

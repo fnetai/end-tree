@@ -162,7 +162,7 @@ async function endAll({ heard, signalled, signalName = null }) {
   };
   await endTree(treeOf(children, { starts: shared.starts, mark: mark(), whole: leaving && isProgram() }), { grace: graceOf(children), heard, told: shared.told, signalled, signalName, endedBySignal, speakers, hurry: shared.hurry, blind: blind(children) });
   // removeAllListeners() above strips exit listeners too; clean up running, seen/starts, and ownChildren
-  // the same way endChildren() does so a staying program (leaves: false) releases signal listeners (#1175 C1).
+  // the same way endChildren() does so a staying program (leaves: false) releases signal listeners.
   for (const child of children) {
     const entry = running.get(child);
     if (entry?.seen) {
@@ -251,7 +251,7 @@ function onSignal(name) {
   if (name === 'SIGHUP' && othersListen(name)) return;
   if (name === 'SIGINT') pressed = Date.now();
   // Read foreground once at the moment of the signal (not mid-end: shell may reclaim tty).
-  // Single-PID SIGINT without a terminal (isForeground() === false) must fall through to HEARD_TRIES/SIGTERM (#1175 B, #1177).
+  // Single-PID SIGINT without a terminal (isForeground() === false) must fall through to HEARD_TRIES/tell().
   const fg = name === 'SIGINT' ? isForeground() : null;
   begin(name, {
     // A command that the same signal has just ended: it went to the whole group, and everybody has heard it.
