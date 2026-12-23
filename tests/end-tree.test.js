@@ -256,12 +256,71 @@ posix('the program is the root: what its commands started ends with it, however 
   }, 30_000);
 
   test('also by a signal while no command runs', async () => {
-    const ways = [['SIGTERM', (child) => child.kill('SIGTERM')], ['SIGINT', (child) => process.kill(-child.pid, 'SIGINT')]]; // Ctrl+C goes to everybody
-    for (const [sig, tell] of ways) {
-      const back = program(200);
-      const { by, left, ms } = await ends(`follow(sh(${q(`${back.command} & true`)}), {}); await sleep(4000);`, [back], async (child) => { await Bun.sleep(600); tell(child); });
-      expect({ by, left, inTime: ms < 3000, tidy: back.heard().at(-1) }).toEqual({ by: sig, left: 0, inTime: true, tidy: 'tidy' });
-    }
+    const back1 = program(200);
+    const sigterm = await ends(`follow(sh(${q(`${back1.command} & true`)}), {}); await sleep(4000);`, [back1], async (child) => { await Bun.sleep(600); child.kill('SIGTERM'); });
+    expect({ by: sigterm.by, left: sigterm.left, inTime: sigterm.ms < 3000, tidy: back1.heard().at(-1) }).toEqual({ by: 'SIGTERM', left: 0, inTime: true, tidy: 'tidy' });
+
+    // Real PTY Ctrl+C (0x03) so the process and its background child are in the terminal foreground group.
+    const back2 = program(200);
+    const file = path.join(dir, `script-pty-${++n}.mjs`);
+    fs.writeFileSync(file, `${PRELUDE}follow(sh(${q(`${back2.command} & true`)}), {}); await sleep(4000);`);
+    const rcFile = path.join(dir, `pty-rc-${n}`);
+    const ptyPy = path.join(dir, `pty-ctrlc-${n}.py`);
+    fs.writeFileSync(ptyPy, `
+import errno, fcntl, os, pty, select, shlex, subprocess, sys, termios, time
+cmd, ready, rc_file = sys.argv[1], sys.argv[2], sys.argv[3]
+master, slave = pty.openpty()
+env = dict(os.environ)
+env["PS1"] = "__READY__\\n"
+env["HISTFILE"] = "/dev/null"
+proc = subprocess.Popen(["bash", "--norc", "--noprofile", "-i"], stdin=slave, stdout=slave, stderr=slave, env=env, start_new_session=True, close_fds=True)
+os.close(slave)
+fcntl.fcntl(master, fcntl.F_SETFL, fcntl.fcntl(master, fcntl.F_GETFL) | os.O_NONBLOCK)
+buf = b""
+def drain(dur=0.1):
+    global buf
+    end = time.monotonic() + dur
+    while time.monotonic() < end:
+        r, _, _ = select.select([master], [], [], 0.02)
+        if not r: continue
+        try:
+            d = os.read(master, 65536)
+            if not d: break
+            buf += d
+        except OSError as e:
+            if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK): continue
+            break
+t0 = time.monotonic()
+while b"__READY__" not in buf and time.monotonic() - t0 < 5.0:
+    drain(0.05)
+os.write(master, f"set -m; PROMPT_COMMAND='__rc=$?; if [ -f {shlex.quote(rc_file)}.go ]; then printf \"%d\" $__rc > {shlex.quote(rc_file)}; fi'\\n".encode())
+drain(0.15)
+os.write(master, f"touch {shlex.quote(rc_file)}.go; {cmd}\\n".encode())
+t_ready = time.monotonic()
+while not (os.path.exists(ready) and os.path.getsize(ready) > 0) and time.monotonic() - t_ready < 5.0:
+    drain(0.05)
+time.sleep(0.6)
+t_sig = time.monotonic()
+os.write(master, b"\\x03")
+while not os.path.exists(rc_file) and time.monotonic() - t_sig < 5.0:
+    drain(0.05)
+elapsed = int((time.monotonic() - t_sig) * 1000)
+rc = int(open(rc_file).read().strip()) if os.path.exists(rc_file) else -1
+os.write(master, b"exit\\n")
+try: proc.wait(timeout=2)
+except subprocess.TimeoutExpired: proc.kill()
+os.close(master)
+print(f"{rc} {elapsed}")
+`);
+    const ptyRun = Bun.spawnSync(['python3', ptyPy, `${q(process.execPath)} ${q(file)}`, back2.said, rcFile], { stdout: 'pipe', stderr: 'pipe' });
+    expect(ptyRun.exitCode, ptyRun.stderr.toString()).toBe(0);
+    const [rcStr, msStr] = ptyRun.stdout.toString().trim().split(/\s+/);
+    const by = Number(rcStr) === 130 ? 'SIGINT' : Number(rcStr);
+    const ms = Number(msStr);
+    await Bun.sleep(200);
+    const left = alive(back2.pid()) ? 1 : 0;
+    if (left) try { process.kill(back2.pid(), 'SIGKILL'); } catch {}
+    expect({ by, left, inTime: ms < 3000, tidy: back2.heard().at(-1) }).toEqual({ by: 'SIGINT', left: 0, inTime: true, tidy: 'tidy' });
   }, 30_000);
 
   test('and when that has ended by itself, or is not from a command, the program is an ordinary one again', async () => {
@@ -750,6 +809,7 @@ posix('Design I proofs (end-tree)', () => {
   test('SIGINT to our group without a terminal (timeout -s INT) lets a leaf catching only SIGINT that tolerates a second SIGINT end clean', async () => {
     const script = path.join(dir, `catch-int-twice-${++n}.mjs`);
     const outFile = path.join(dir, `catch-int-twice-${n}.out`);
+    const readyFile = path.join(dir, `catch-int-twice-${n}.ready`);
     fs.writeFileSync(script, `
 import fs from 'node:fs';
 let handling = false;
@@ -761,14 +821,23 @@ process.on('SIGINT', () => {
     process.exit(0);
   }, 250);
 });
+fs.writeFileSync(${JSON.stringify(readyFile)}, String(process.pid));
 setInterval(() => {}, 1000);
 `);
-    const { by, ms } = await ends(
+    const leaf = {
+      pid: () => Number(fs.readFileSync(readyFile, 'utf8').trim()),
+      async up() {
+        for (let i = 0; i < 200 && !(fs.existsSync(readyFile) && fs.readFileSync(readyFile, 'utf8').trim()); i++) await Bun.sleep(25);
+        expect(this.pid()).toBeGreaterThan(1);
+        started.add(this.pid());
+      },
+    };
+    const { by, ms, left } = await ends(
       `follow(spawn(${q(process.execPath)}, [${q(script)}], { stdio: 'ignore' }), {});`,
-      [],
+      [leaf],
       (child) => process.kill(-child.pid, 'SIGINT')
     );
-    expect(by).toBe('SIGINT');
+    expect({ by, left }).toEqual({ by: 'SIGINT', left: 0 });
     expect(ms).toBeLessThan(2000);
     expect(fs.existsSync(outFile)).toBe(true);
     expect(fs.readFileSync(outFile, 'utf8')).toBe('tidy\n');
@@ -777,20 +846,29 @@ setInterval(() => {}, 1000);
   test('SIGINT to our pid without a terminal sends SIGINT to a leaf child catching only SIGINT', async () => {
     const pyScript = path.join(dir, `catch-int-only-${++n}.py`);
     const outFile = path.join(dir, `catch-int-only-${n}.out`);
+    const readyFile = path.join(dir, `catch-int-only-${n}.ready`);
     fs.writeFileSync(pyScript, `
-import sys, time
+import os, time
 try:
-    sys.stderr.write("ready\\n"); sys.stderr.flush()
+    open(${JSON.stringify(readyFile)}, "w").write(str(os.getpid()))
     time.sleep(20)
 finally:
     open(${JSON.stringify(outFile)}, "w").write("finally\\n")
 `);
-    const { by, ms } = await ends(
+    const leaf = {
+      pid: () => Number(fs.readFileSync(readyFile, 'utf8').trim()),
+      async up() {
+        for (let i = 0; i < 200 && !(fs.existsSync(readyFile) && fs.readFileSync(readyFile, 'utf8').trim()); i++) await Bun.sleep(25);
+        expect(this.pid()).toBeGreaterThan(1);
+        started.add(this.pid());
+      },
+    };
+    const { by, ms, left } = await ends(
       `follow(spawn('python3', [${q(pyScript)}], { stdio: 'ignore' }), {});`,
-      [],
+      [leaf],
       (child) => child.kill('SIGINT')
     );
-    expect(by).toBe('SIGINT');
+    expect({ by, left }).toEqual({ by: 'SIGINT', left: 0 });
     expect(ms).toBeLessThan(2000);
     expect(fs.existsSync(outFile)).toBe(true);
     expect(fs.readFileSync(outFile, 'utf8')).toBe('finally\n');
