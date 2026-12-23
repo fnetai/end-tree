@@ -293,7 +293,7 @@ def drain(dur=0.1):
 t0 = time.monotonic()
 while b"__READY__" not in buf and time.monotonic() - t0 < 5.0:
     drain(0.05)
-os.write(master, f"set -m; PROMPT_COMMAND='__rc=$?; if [ -f {shlex.quote(rc_file)}.go ]; then printf \"%d\" $__rc > {shlex.quote(rc_file)}; fi'\\n".encode())
+os.write(master, f"set -m; PROMPT_COMMAND='__rc=$?; if [ -f {shlex.quote(rc_file)}.go ]; then printf %d $__rc > {shlex.quote(rc_file)}; fi'\\n".encode())
 drain(0.15)
 os.write(master, f"touch {shlex.quote(rc_file)}.go; {cmd}\\n".encode())
 t_ready = time.monotonic()
