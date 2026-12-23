@@ -133,7 +133,14 @@ export async function endTree(tree, options) {
   endings.add(tree);
   try {
     if (process.platform === 'win32') {
-      await Promise.all(tree.roots.filter((root) => !root.ended).map((root) => endOnWindows(root.pid)));
+      await endOnWindows(tree.roots, {
+        grace: options?.grace,
+        heard: options?.heard,
+        hurry: options?.hurry,
+        signalName: options?.signalName,
+        speakers: options?.speakers,
+        whole: options?.whole === true,
+      });
       return;
     }
     const all = steps(tree, options);
@@ -154,7 +161,7 @@ function block(ms) {
 /** The same in the moment in which the program is leaving (`process.exit`): returns when nothing of it is left. */
 export function endTreeNow(tree, options) {
   if (process.platform === 'win32') {
-    for (const { pid, ended } of tree.roots) if (!ended) endOnWindowsNow(pid);
+    endOnWindowsNow(tree.roots, { whole: options?.whole === true });
     return;
   }
   const all = steps(tree, options);

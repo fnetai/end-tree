@@ -69,7 +69,13 @@ process that you did not start with `spawn`.
 | after `grace` (5000 ms) | SIGKILL to all that is left |
 
 A command that a program starts while it is ending is followed and not told: it is most likely
-cleaning up. On Windows the tree ends at once, by `taskkill /T /F`: programs cannot be asked there.
+cleaning up. On Windows (under Bun via `bun:ffi` `kernel32.dll`), each followed child gets its own
+Job Object (`KILL_ON_JOB_CLOSE | BREAKAWAY_OK`) — never the root process itself, so `detached: true`
+children live on. A non-empty job handle is kept until empty or the root ends (empty handles close
+immediately); `timeout:` and normal ends call `TerminateJobObject` at once; Ctrl+C, `SIGBREAK`, and
+`SIGHUP` (from `CTRL_CLOSE_EVENT`, capped at `4 s`) wait up to `grace` and exit `130`, terminating
+a job when only `cmd.exe` remains for two consecutive polls. `taskkill /T /F` is kept only as a
+fallback when `bun:ffi` is unavailable (Node.js) or job assignment fails.
 
 ## End the commands of a program with it
 

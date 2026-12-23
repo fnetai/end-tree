@@ -128,23 +128,7 @@ export function signal(pid, name) {
   }
 }
 
-/** Windows seam for Job Object attachment (#527); no-op today. */
-export function followOnWindows(_pid) {}
-
-/** Windows ends a tree itself, and at once: its programs cannot be asked. */
-export function endOnWindows(pid) {
-  return new Promise((resolve) => {
-    const killer = builtin('node:child_process').spawn('taskkill', TASKKILL(pid), { stdio: 'ignore', windowsHide: true });
-    killer.once('close', resolve);
-    killer.once('error', resolve);
-  });
-}
-
-export function endOnWindowsNow(pid) {
-  builtin('node:child_process').spawnSync('taskkill', TASKKILL(pid), { stdio: 'ignore', windowsHide: true });
-}
-
-const TASKKILL = (pid) => ['/PID', String(pid), '/T', '/F'];
+export { endOnWindows, endOnWindowsNow, followOnWindows, hasLiveWindowsJobs, hasWindowsConsole, releaseOnWindows, windowsJobStats } from './windows.js';
 
 function fgFromProc() {
   try {

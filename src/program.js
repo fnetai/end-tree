@@ -4,12 +4,17 @@
  */
 import { SPEC } from './constants.js';
 import { GRACE, endTree, endTreeNow, endings } from './end-trees.js';
-import { followOnWindows, ignores, isForeground, knowsOrigins, readTable, startOf } from './machine.js';
+import { followOnWindows, hasLiveWindowsJobs, ignores, isForeground, knowsOrigins, readTable, releaseOnWindows, startOf } from './machine.js';
 import { Tree } from './tree.js';
 
 const builtin = (name) => process.getBuiltinModule(`node:${name}`);
 const SIGNALS = SPEC.SIGNALS;
 const ERRORS = ['uncaughtException', 'unhandledRejection'];
+const isWin = () => process.platform === 'win32';
+const WIN_CTRL_EXIT = 3221225786; // 0xC000013A (unhandled Ctrl+C / CTRL_CLOSE on Windows)
+const signalCodeOf = (name) => SIGNALS[name] ?? (name === 'SIGBREAK' ? 130 : 1);
+const isSignalExit = (code, sig) => sig in SIGNALS || sig === 'SIGBREAK' || Object.values(SIGNALS).includes(code) || (isWin() && code === WIN_CTRL_EXIT);
+const allSignals = () => (isWin() ? [...Object.keys(SIGNALS), 'SIGBREAK'] : Object.keys(SIGNALS));
 /** A second Ctrl+C sooner than this is still the first one: a flow in a flow hears one press more than once. */
 const TWICE = SPEC.TWICE;
 const MAX_STARTS = 10_000;
@@ -158,9 +163,10 @@ async function endAll({ heard, signalled, signalName = null }) {
   for (const child of children) if (!child[OURS]) child.removeAllListeners();
   const endedBySignal = (pid) => {
     const { exitCode, signalCode } = children.find((child) => child.pid === pid);
-    return signalCode in SIGNALS || Object.values(SIGNALS).includes(exitCode);
+    return isSignalExit(exitCode, signalCode);
   };
-  await endTree(treeOf(children, { starts: shared.starts, mark: mark(), whole: leaving && isProgram() }), { grace: graceOf(children), heard, told: shared.told, signalled, signalName, endedBySignal, speakers, hurry: shared.hurry, blind: blind(children) });
+  const whole = leaving && isProgram();
+  await endTree(treeOf(children, { starts: shared.starts, mark: mark(), whole }), { grace: graceOf(children), heard, told: shared.told, signalled, signalName, endedBySignal, speakers, hurry: shared.hurry, blind: blind(children), whole });
   // removeAllListeners() above strips exit listeners too; clean up running, seen/starts, and ownChildren
   // the same way endChildren() does so a staying program (leaves: false) releases signal listeners.
   for (const child of children) {
@@ -171,6 +177,7 @@ async function endAll({ heard, signalled, signalName = null }) {
     }
     running.delete(child);
     ownChildren.delete(child);
+    if (child.pid) releaseOnWindows(child.pid);
   }
 }
 const OURS = Symbol('a command that asks whether it may go on');
@@ -195,7 +202,7 @@ function othersListen(name) {
   return others > (signalExit && name in SIGNALS ? signalExit.count ?? 1 : 0);
 }
 
-function begin(name, { heard = false, signalled = name in SIGNALS, leaves, end }) {
+function begin(name, { heard = false, signalled = name in SIGNALS || name === 'SIGBREAK', leaves, end }) {
   first = name;
   last = name;
   since = Date.now();
@@ -225,7 +232,7 @@ async function settle(ours) {
   if (leaving) {
     let late;
     const enough = new Promise((resolve) => { late = setTimeout(resolve, Math.max(SPEC.GRACE, shared.maxGrace) + 2000, true); });
-    if (first in SIGNALS) await Promise.race([pipelinesEnd(), enough]);
+    if (first in SIGNALS || first === 'SIGBREAK') await Promise.race([pipelinesEnd(), enough]);
     while (shared.ending.size > 0) {
       const all = [...shared.ending];
       if (await Promise.race([Promise.all(all), enough]) === true) break;
@@ -241,6 +248,16 @@ async function settle(ours) {
 function onSignal(name) {
   if (first !== null) {
     if (first === 'end') asked ??= name;
+    // M3b: CTRL_BREAK after Ctrl+C means "hurry now" on Windows (GitHub Actions sends Ctrl+C then Ctrl+Break).
+    // For a duplicate standalone SIGBREAK, apply TWICE so a nested echo within 500 ms does not hurry.
+    if (isWin() && name === 'SIGBREAK') {
+      const now = Date.now();
+      if (first !== 'SIGBREAK' || (pressed > 0 && now - pressed >= TWICE)) {
+        shared.hurry.now = true;
+      }
+      pressed ||= now;
+      return;
+    }
     if (name !== 'SIGINT') return;
     const now = Date.now();
     if (pressed > 0 && now - pressed >= TWICE) shared.hurry.now = true;
@@ -249,13 +266,14 @@ function onSignal(name) {
   }
   // To a program that listens to it, it says something else, as a rule to read its settings again.
   if (name === 'SIGHUP' && othersListen(name)) return;
-  if (name === 'SIGINT') pressed = Date.now();
+  if (name === 'SIGINT' || (isWin() && name === 'SIGBREAK')) pressed = Date.now();
   // Read foreground once at the moment of the signal (not mid-end: shell may reclaim tty).
   // Single-PID SIGINT without a terminal (isForeground() === false) must fall through to HEARD_TRIES/tell().
   const fg = name === 'SIGINT' ? isForeground() : null;
+  const winConsoleSig = isWin() && (name === 'SIGBREAK' || name === 'SIGHUP');
   begin(name, {
     // A command that the same signal has just ended: it went to the whole group, and everybody has heard it.
-    heard: (name === 'SIGINT' && fg !== false) || Date.now() - struck < SPEC.HEARD_WINDOW ? name : false,
+    heard: (name === 'SIGINT' && fg !== false) || winConsoleSig || Date.now() - struck < SPEC.HEARD_WINDOW ? name : false,
     leaves: shared.rootLeaves || [...managers].some((manager) => manager.leaves) || !othersListen(name),
     end: () => leaveBy(name),
   });
@@ -264,7 +282,11 @@ function onSignal(name) {
 /** By the signal itself, so that whoever started this program sees how it ended. */
 function leaveBy(name) {
   done = true;
-  for (const one of Object.keys(SIGNALS)) process.off(one, listeners[one]);
+  for (const one of allSignals()) process.off(one, listeners[one]);
+  if (isWin()) {
+    // On Windows `process.kill(pid, 'SIGINT')` yields 0xC000013A; heard signals exit 130 (SPEC / #527).
+    process.exit(signalCodeOf(name));
+  }
   setTimeout(() => process.exit(SIGNALS[name]), 500);
   process.kill(process.pid, name);
 }
@@ -277,7 +299,7 @@ function onError(kind, error) {
   begin('error', { leaves: true, end: () => process.exit(1) });
 }
 
-const listeners = Object.fromEntries(Object.keys(SIGNALS).map((name) => [name, () => onSignal(name)]));
+const listeners = Object.fromEntries([...Object.keys(SIGNALS), 'SIGBREAK'].map((name) => [name, () => onSignal(name)]));
 const errorListeners = Object.fromEntries(ERRORS.map((kind) => [kind, (error) => onError(kind, error)]));
 for (const one of Object.values({ ...listeners, ...errorListeners })) shared.listeners.add(one);
 let listening = false;
@@ -285,7 +307,7 @@ let notYet = null;
 const AGAIN = 2000; // how often it is asked whether what a command left behind is still there
 
 /** Who was started with `nohup` is not to hear that the terminal is gone; and to listen would undo it. */
-const heardHere = () => Object.keys(SIGNALS).filter((name) => name !== 'SIGHUP' || ignores(process.pid, 1) === false);
+const heardHere = () => (isWin() ? allSignals() : Object.keys(SIGNALS).filter((name) => name !== 'SIGHUP' || ignores(process.pid, 1) === false));
 
 /** Signals are listened to while a command runs, or something that one left behind. Else the program just ends, as any other. */
 function listen() {
@@ -304,7 +326,7 @@ function listenNoMore({ at } = {}) {
       return;
     }
     listening = false;
-    for (const name of Object.keys(SIGNALS)) process.off(name, listeners[name]);
+    for (const name of allSignals()) process.off(name, listeners[name]);
   };
   const stopIn = (ms) => {
     notYet = setTimeout(stop, ms);
@@ -377,11 +399,13 @@ function watchSpawns() {
         if (!child || spawnMeta.get(child)?.detached === true) return;
         ownChildren.add(child);
         done = false;
+        if (child.pid) followOnWindows(child.pid);
         listen();
         const doneOne = () => {
           child.off?.('exit', doneOne);
           if (errorMonitor) child.off?.(errorMonitor, doneOne);
           ownChildren.delete(child);
+          if (!running.has(child) && child.pid) releaseOnWindows(child.pid);
           if (ownChildren.size === 0) listenNoMore();
         };
         child.once('exit', doneOne);
@@ -439,7 +463,7 @@ function nobodyIsLeft({ own = isProgram() } = {}) {
   const tree = wholeTree([], own);
   for (let looks = 0; looks < 2; looks++) {
     const table = readTable();
-    if (!table) return running.size === 0;
+    if (!table) return running.size === 0 && (!isWin() || !hasLiveWindowsJobs());
     tree.update(table);
     if (tree.pids.length > 0) return false;
   }
@@ -456,7 +480,7 @@ function onExit() {
     const tree = wholeTree([...endings].flatMap((one) => one.roots));
     // Its time began with the signal, if there was one.
     const grace = first === null ? graceOf(children) : Math.max(0, graceOf(children) - (Date.now() - since));
-    endTreeNow(tree, { grace, told: shared.told, speakers, blind: blind(children) });
+    endTreeNow(tree, { grace, told: shared.told, speakers, blind: blind(children), whole: isProgram() });
   } catch (error) {
     report(error); // and the exit code stays what it is
   }
@@ -509,7 +533,7 @@ export function follow(child, { grace = GRACE, mark: step = null, group = false,
   watchExit();
   listen();
   child.once('exit', (code, signal) => {
-    if (signal in SIGNALS || Object.values(SIGNALS).includes(code)) {
+    if (isSignalExit(code, signal)) {
       struck = Date.now();
       setTimeout(() => {}, SPEC.SETTLE_WAIT); // The same signal may be on its way to us: a program with nothing left to do stays for it
     }
@@ -525,7 +549,9 @@ function forget(child) {
     if (entry.starts) rememberInto(entry.starts, entry.seen.starts);
   }
   ownChildren.delete(child);
-  if (running.delete(child)) listenNoMore();
+  const removed = running.delete(child);
+  if (child.pid) releaseOnWindows(child.pid);
+  if (removed) listenNoMore();
 }
 
 /**
@@ -555,6 +581,7 @@ export async function endChildren(children, { grace = GRACE, mark: step = null, 
       }
       running.delete(child);
       ownChildren.delete(child);
+      if (child.pid) releaseOnWindows(child.pid);
     }
     listenNoMore();
   });
@@ -596,13 +623,13 @@ export class Run {
    */
   async mayGoOn(how) {
     // A command that ended by the signal of a Ctrl+C is often heard before the Ctrl+C itself.
-    const bySignal = how && (how.signal in SIGNALS || Object.values(SIGNALS).includes(how.code));
+    const bySignal = how && isSignalExit(how.code, how.signal);
     if (bySignal && first === null) await new Promise((resolve) => setTimeout(resolve, 50));
     if (first !== null) {
       // Nothing starts any more in a program that is leaving, also not a run that begins only now.
       if (leaving && first !== 'end') await new Promise(() => {});
       await over;
     }
-    if (this.isOver) throw this.#fail(`The run was ended by ${last}.`, SIGNALS[last] ?? 1);
+    if (this.isOver) throw this.#fail(`The run was ended by ${last}.`, signalCodeOf(last));
   }
 }
