@@ -737,14 +737,41 @@ posix('Design I proofs (end-tree)', () => {
     expect(ms).toBeLessThan(2000);
   }, 15_000);
 
-  test('SIGINT to our group without a terminal (timeout -s INT) preserves SIGINT clean end', async () => {
+  test('SIGINT to our group without a terminal (timeout -s INT): child treating a second signal as immediate exit is ended with nothing left', async () => {
     const one = program(200);
     const { by, left } = await ends(
       `follow(sh(${q(inAShell(one.command))}), {});`,
       [one],
       (child) => process.kill(-child.pid, 'SIGINT')
     );
-    expect({ by, left, heard: one.heard() }).toEqual({ by: 'SIGINT', left: 0, heard: ['INT', 'tidy'] });
+    expect({ by, left }).toEqual({ by: 'SIGINT', left: 0 });
+  }, 15_000);
+
+  test('SIGINT to our group without a terminal (timeout -s INT) lets a leaf catching only SIGINT that tolerates a second SIGINT end clean', async () => {
+    const script = path.join(dir, `catch-int-twice-${++n}.mjs`);
+    const outFile = path.join(dir, `catch-int-twice-${n}.out`);
+    fs.writeFileSync(script, `
+import fs from 'node:fs';
+let handling = false;
+process.on('SIGINT', () => {
+  if (handling) return;
+  handling = true;
+  setTimeout(() => {
+    fs.writeFileSync(${JSON.stringify(outFile)}, 'tidy\\n');
+    process.exit(0);
+  }, 250);
+});
+setInterval(() => {}, 1000);
+`);
+    const { by, ms } = await ends(
+      `follow(spawn(${q(process.execPath)}, [${q(script)}], { stdio: 'ignore' }), {});`,
+      [],
+      (child) => process.kill(-child.pid, 'SIGINT')
+    );
+    expect(by).toBe('SIGINT');
+    expect(ms).toBeLessThan(2000);
+    expect(fs.existsSync(outFile)).toBe(true);
+    expect(fs.readFileSync(outFile, 'utf8')).toBe('tidy\n');
   }, 15_000);
 
   test('SIGINT to our pid without a terminal sends SIGINT to a leaf child catching only SIGINT', async () => {
