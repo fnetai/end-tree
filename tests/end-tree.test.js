@@ -403,7 +403,13 @@ posix('a machine that says less', () => {
     const [one, two] = [program(300), program(300)];
     const { by, left, err } = await ends(`${without('ps')} follow(sh(${q(`exec ${one.command}`)}), { blind: () => console.error('blind') });
       follow(sh(${q(inAShell(two.command))}, { detached: true }), { group: true });`, [one, two], (child) => child.kill('SIGTERM'));
-    expect({ by, left, err, one: one.heard(), two: two.heard() }).toEqual({ by: 'SIGTERM', left: 0, err: 'blind', one: ['TERM', 'tidy'], two: ['TERM', 'tidy'] });
+    if (process.platform === 'darwin') {
+      expect(err).toContain('falling back to ps');
+      expect(err.trim().endsWith('blind')).toBe(true);
+    } else {
+      expect(err).toBe('blind');
+    }
+    expect({ by, left, one: one.heard(), two: two.heard() }).toEqual({ by: 'SIGTERM', left: 0, one: ['TERM', 'tidy'], two: ['TERM', 'tidy'] });
   }, 30_000);
 });
 
@@ -695,20 +701,49 @@ posix('Design I proofs (end-tree)', () => {
     const [one, two] = [program(500), program(500)];
     const copy = path.join(dir, `copy-030-${++n}`);
     fs.cpSync(path.dirname(END_TREE), copy, { recursive: true });
-    const { by, left } = await ends(
-      `// Seed the 0.2.0 shape (no hurry/maxGrace/rootArmed/rootLeaves) before loading the second copy.
-       const s = globalThis[Symbol.for('@fnet/ending')] = { ending: new Set(), listeners: new Set(), id: null };
-       const other = await import(${q(path.join(copy, 'index.js'))});
-       follow(sh(${q(inAShell(one.command))}), {});
-       other.follow(spawn('/bin/sh', ['-c', ${q(inAShell(two.command))}], { stdio: 'ignore', env: other.childEnv() }), {});`,
-      [one, two],
-      (child) => child.kill('SIGTERM')
-    );
-    expect({ by, left, one: one.heard(), two: two.heard() }).toEqual({
+    // Seed the 0.2.0 shape BEFORE loading either copy so both bind to the same shared object.
+    const file = path.join(dir, `mix-020-030-${++n}.mjs`);
+    fs.writeFileSync(file, `
+      import { spawn } from 'node:child_process';
+      globalThis[Symbol.for('@fnet/ending')] = { ending: new Set(), listeners: new Set(), id: null };
+      const first = await import(${q(END_TREE)});
+      const second = await import(${q(path.join(copy, 'index.js'))});
+      const sh = (cmd, env) => spawn('/bin/sh', ['-c', cmd], { stdio: 'ignore', env });
+      first.follow(sh(${q(inAShell(one.command))}, first.childEnv()), {});
+      second.follow(sh(${q(inAShell(two.command))}, second.childEnv()), {});
+      setTimeout(() => {}, 20000);
+    `);
+    const child = spawn(process.execPath, [file], { stdio: 'ignore' });
+    await Bun.sleep(400);
+    child.kill('SIGTERM');
+    const by = await new Promise((r) => child.once('exit', (c, s) => r(s ?? c)));
+    await Bun.sleep(200);
+    expect({ by, left: [one, two].filter((p) => alive(p.pid())).length, one: one.heard(), two: two.heard() }).toEqual({
       by: 'SIGTERM',
       left: 0,
       one: ['TERM', 'tidy'],
       two: ['TERM', 'tidy'],
     });
   }, 30_000);
+
+  test('SIGINT to our pid without a terminal sends SIGTERM to children cleanly and exits SIGINT (#1175 B)', async () => {
+    const one = program(200);
+    const { by, ms, left } = await ends(
+      `follow(sh(${q(inAShell(one.command))}), {});`,
+      [one],
+      (child) => child.kill('SIGINT')
+    );
+    expect({ by, left, heard: one.heard() }).toEqual({ by: 'SIGINT', left: 0, heard: ['TERM', 'tidy'] });
+    expect(ms).toBeLessThan(2000);
+  }, 15_000);
+
+  test('SIGINT to our group without a terminal (timeout -s INT) preserves SIGINT delivery (#1175 B)', async () => {
+    const one = program(200);
+    const { by, left } = await ends(
+      `follow(sh(${q(inAShell(one.command))}), {});`,
+      [one],
+      (child) => process.kill(-child.pid, 'SIGINT')
+    );
+    expect({ by, left }).toEqual({ by: 'SIGINT', left: 0 });
+  }, 15_000);
 });

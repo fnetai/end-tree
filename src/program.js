@@ -4,7 +4,7 @@
  */
 import { SPEC } from './constants.js';
 import { GRACE, endTree, endTreeNow, endings } from './end-trees.js';
-import { followOnWindows, ignores, knowsOrigins, readTable, startOf } from './machine.js';
+import { followOnWindows, ignores, isForeground, knowsOrigins, readTable, startOf } from './machine.js';
 import { Tree } from './tree.js';
 
 const builtin = (name) => process.getBuiltinModule(`node:${name}`);
@@ -152,7 +152,7 @@ const treeOf = (children, { starts: before = [], mark: one = null, others = [], 
 const graceOf = (children) => (children.length > 0 ? Math.max(...children.map((child) => running.get(child).grace)) : lastGrace);
 const blind = (children) => () => children.forEach((child) => running.get(child)?.blind?.());
 
-async function endAll({ heard, signalled }) {
+async function endAll({ heard, signalled, signalName = null }) {
   const children = [...running.keys()];
   // A listener of whoever started a process itself would end the program while others are still ending.
   for (const child of children) if (!child[OURS]) child.removeAllListeners();
@@ -160,10 +160,18 @@ async function endAll({ heard, signalled }) {
     const { exitCode, signalCode } = children.find((child) => child.pid === pid);
     return signalCode in SIGNALS || Object.values(SIGNALS).includes(exitCode);
   };
-  await endTree(treeOf(children, { starts: shared.starts, mark: mark(), whole: leaving && isProgram() }), { grace: graceOf(children), heard, told: shared.told, signalled, endedBySignal, speakers, hurry: shared.hurry, blind: blind(children) });
-  // removeAllListeners() above strips watchSpawns()'s exit listener too; clear ended children from ownChildren
-  // so a staying program (leaves: false) can still release signal listeners via listenNoMore().
-  for (const child of children) ownChildren.delete(child);
+  await endTree(treeOf(children, { starts: shared.starts, mark: mark(), whole: leaving && isProgram() }), { grace: graceOf(children), heard, told: shared.told, signalled, signalName, endedBySignal, speakers, hurry: shared.hurry, blind: blind(children) });
+  // removeAllListeners() above strips exit listeners too; clean up running, seen/starts, and ownChildren
+  // the same way endChildren() does so a staying program (leaves: false) releases signal listeners (#1175 C1).
+  for (const child of children) {
+    const entry = running.get(child);
+    if (entry?.seen) {
+      remember(entry.seen.living);
+      if (entry.starts) rememberInto(entry.starts, entry.seen.starts);
+    }
+    running.delete(child);
+    ownChildren.delete(child);
+  }
 }
 const OURS = Symbol('a command that asks whether it may go on');
 
@@ -195,7 +203,7 @@ function begin(name, { heard = false, signalled = name in SIGNALS, leaves, end }
   if (name !== 'end') ends += 1; // Its runs came to their own end
   shared.hurry.now = false;
   const silent = speak();
-  const ended = endAll({ heard, signalled }).catch(() => {});
+  const ended = endAll({ heard, signalled, signalName: signalled ? name : null }).catch(() => {});
   shared.ending.add(ended);
   over = settle(ended).then(() => {
     silent();
@@ -242,9 +250,12 @@ function onSignal(name) {
   // To a program that listens to it, it says something else, as a rule to read its settings again.
   if (name === 'SIGHUP' && othersListen(name)) return;
   if (name === 'SIGINT') pressed = Date.now();
+  // Read foreground once at the moment of the signal (not mid-end: shell may reclaim tty).
+  // Single-PID SIGINT without a terminal (isForeground() === false) must fall through to HEARD_TRIES/SIGTERM (#1175 B, #1177).
+  const fg = name === 'SIGINT' ? isForeground() : null;
   begin(name, {
     // A command that the same signal has just ended: it went to the whole group, and everybody has heard it.
-    heard: name === 'SIGINT' || Date.now() - struck < SPEC.HEARD_WINDOW ? name : false,
+    heard: (name === 'SIGINT' && fg !== false) || Date.now() - struck < SPEC.HEARD_WINDOW ? name : false,
     leaves: shared.rootLeaves || [...managers].some((manager) => manager.leaves) || !othersListen(name),
     end: () => leaveBy(name),
   });

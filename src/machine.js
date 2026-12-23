@@ -84,7 +84,17 @@ export function carriers(pids, mark) {
 /** Does macOS hide the environment of this process? Unsure is no. */
 export const hides = (pid) => knowsOrigins() && mac().start(pid)?.includes('PATH=') === false;
 
-/** Does it ignore this signal, by its number (SIGHUP 1, SIGINT 2)? Null where the machine does not say. */
+/** Does this process lead the foreground process group of its controlling terminal? Null when unreadable. */
+export function isForeground() {
+  if (process.platform === 'win32') return null;
+  if (process.platform === 'linux') {
+    const fg = fgFromProc();
+    if (fg !== null) return fg;
+    return fgFromPs();
+  }
+  if (process.platform === 'darwin' && mac()) return mac().isForeground();
+  return fgFromPs();
+}
 export function ignores(pid, number) {
   if (process.platform === 'darwin') return mac()?.ignores(pid, number) ?? null;
   try {
@@ -122,6 +132,33 @@ export function endOnWindowsNow(pid) {
 }
 
 const TASKKILL = (pid) => ['/PID', String(pid), '/T', '/F'];
+
+function fgFromProc() {
+  try {
+    const stat = builtin('node:fs').readFileSync('/proc/self/stat', 'utf8');
+    const rest = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+    if (rest.length < 6) return null;
+    const pgrp = Number(rest[2]);
+    const tpgid = Number(rest[5]);
+    if (!Number.isFinite(pgrp) || !Number.isFinite(tpgid)) return null;
+    return tpgid > 0 && tpgid === pgrp;
+  } catch {
+    return null;
+  }
+}
+
+function fgFromPs() {
+  try {
+    const line = ps(['-o', 'pid=,pgid=,tpgid=', '-p', String(process.pid)]).trim();
+    const match = /^\s*(\d+)\s+(\d+)\s+(-?\d+)\s*$/.exec(line);
+    if (!match) return null;
+    const pgid = Number(match[2]);
+    const tpgid = Number(match[3]);
+    return tpgid > 0 && tpgid === pgid;
+  } catch {
+    return null;
+  }
+}
 
 // ---- Linux: read directly. Small images have no `ps`.
 
@@ -177,6 +214,7 @@ function openKernel(dlopen) {
     sysctl: { args: ['ptr', 'u32', 'ptr', 'ptr', 'ptr', 'usize'], returns: 'i32' },
   });
   const short = new Uint32Array(16); // struct proc_bsdshortinfo: pid, ppid, pgid, status, ...
+  const bsd = new DataView(new ArrayBuffer(136)); // struct proc_bsdinfo: pbi_pgid@100, e_tpgid@112 (PROC_PIDTBSDINFO = 3)
   const unique = new BigUint64Array(7); // struct proc_uniqidentifierinfo: uuid, p_uniqueid, p_puniqueid, ...
   const about = new DataView(new ArrayBuffer(648)); // struct kinfo_proc
   const ask = (mib, into) => {
@@ -209,6 +247,12 @@ function openKernel(dlopen) {
     ignores(pid, number) {
       if (ask([1, 14, 1, pid], about) !== 648) return null; // CTL_KERN, KERN_PROC, KERN_PROC_PID
       return (about.getUint32(232, true) & (1 << (number - 1))) !== 0; // kp_proc.p_sigignore
+    },
+    isForeground() {
+      if (symbols.proc_pidinfo(process.pid, 3, 0, bsd.buffer, 136) !== 136) return null; // PROC_PIDTBSDINFO
+      const pgid = bsd.getUint32(100, true);
+      const tpgid = bsd.getUint32(112, true);
+      return tpgid > 0 && tpgid === pgid;
     },
   };
   if (!all.row(process.pid)) throw new Error('not the structures we know');

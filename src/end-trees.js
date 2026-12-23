@@ -30,7 +30,7 @@ export const endings = new Set();
  * - `hurry`: an object whose `now` becomes true when the grace is over at once.
  * - `blind`: called when the machine does not say what runs, so that only the commands can be ended.
  */
-function* steps(tree, { grace = GRACE, heard = false, told, signalled = false, endedBySignal = () => false, speakers = () => [], hurry = {}, blind = () => {} }) {
+function* steps(tree, { grace = GRACE, heard = false, told, signalled = false, signalName = null, endedBySignal = () => false, speakers = () => [], hurry = {}, blind = () => {} }) {
   if (Number.isNaN(Number(grace))) grace = GRACE; // It would never be over
   const { roots } = tree;
   const running = roots.filter((root) => !root.ended);
@@ -40,7 +40,7 @@ function* steps(tree, { grace = GRACE, heard = false, told, signalled = false, e
   // service manager), and so everybody has heard it. It is ending them in this moment, so wait for a while.
   for (let tries = 0; tries < SPEC.HEARD_TRIES && signalled && !heard && running.length > 0; tries++) {
     yield SPEC.HEARD_POLL;
-    if (running.some(({ pid, group }) => !group && endedBySignal(pid))) heard = 'SIGTERM';
+    if (running.some(({ pid, group }) => !group && endedBySignal(pid))) heard = signalName || 'SIGTERM';
   }
   let table = yield TABLE;
   if (!table) {
