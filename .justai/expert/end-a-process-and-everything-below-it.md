@@ -71,11 +71,14 @@ process that you did not start with `spawn`.
 A command that a program starts while it is ending is followed and not told: it is most likely
 cleaning up. On Windows (under Bun via `bun:ffi` `kernel32.dll`), each followed child gets its own
 Job Object (`KILL_ON_JOB_CLOSE | BREAKAWAY_OK`) — never the root process itself, so `detached: true`
-children live on. A non-empty job handle is kept until empty or the root ends (empty handles close
-immediately); `timeout:` and normal ends call `TerminateJobObject` at once; Ctrl+C, `SIGBREAK`, and
-`SIGHUP` (from `CTRL_CLOSE_EVENT`, capped at `4 s`) wait up to `grace` and exit `130`, terminating
-a job when only `cmd.exe` remains for two consecutive polls. `taskkill /T /F` is kept only as a
-fallback when `bun:ffi` is unavailable (Node.js) or job assignment fails.
+children of the outermost program live on (under `frun` / `fnet cli`, the flow runs inside its
+parent's job so a detached child ends with the outer program). Descendant capture uses
+`GetProcessTimes` (`child >= parent` at every level) to prevent PID-reuse grabs, and non-empty or
+unreadable job handles are kept (tagged with their scope marks) until confirmed empty, their mark
+times out, or the root ends. `timeout:` and normal ends call `TerminateJobObject` and poll until
+empty (max `1 s`); Ctrl+C / `SIGBREAK` exit `130` and `SIGHUP` (from `CTRL_CLOSE_EVENT`, capped at
+`4 s`) exits `129`. `taskkill /T /F` is kept only as a fallback when `bun:ffi` is unavailable
+(Node.js) or job assignment fails.
 
 ## End the commands of a program with it
 

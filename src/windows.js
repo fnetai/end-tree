@@ -5,10 +5,12 @@
  * Putting the root in a job would break G2 ("give it detached: true if it is to stay"),
  * because on Windows a child spawned with `detached: true` stays inside its parent's
  * Job Object unless it asks for `CREATE_BREAKAWAY_FROM_JOB`. With one job per followed
- * child, detached children are never assigned and live on after the root ends.
+ * child, detached children of the outermost program are never assigned and live on after
+ * the root ends. (Under `frun` / `fnet cli`, the flow itself is inside its parent's job,
+ * so `detached: true` holds for the outermost program only.)
  *
  * Falls back to `taskkill /PID <pid> /T /F` when `bun:ffi` is unavailable (e.g. Node.js)
- * or when assigning a child to its job fails.
+ * or when neither the child nor any verified descendant could be assigned to a job.
  */
 const builtin = (name) => process.getBuiltinModule(name);
 
@@ -28,6 +30,8 @@ const INVALID_HANDLE_VALUE = 0xffffffffffffffffn;
 /** Windows ends a console process ~5 s after `CTRL_CLOSE_EVENT` (measured 5009–5040 ms). */
 export const WIN_CLOSE_GRACE_CAP = 4000;
 const WIN_POLL = 50;
+const WIN_KILL_POLL = 10;
+const WIN_KILL_MAX_WAIT = 1000;
 const WIN_EXIT_CTRL = 130;
 
 const TASKKILL = (pid) => ['/PID', String(pid), '/T', '/F'];
@@ -53,7 +57,9 @@ function win() {
       Process32FirstW: { args: [FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
       Process32NextW: { args: [FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
       QueryFullProcessImageNameW: { args: [FFIType.u64, FFIType.u32, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
-      GetConsoleWindow: { args: [], returns: FFIType.u64 },
+      GetProcessTimes: { args: [FFIType.u64, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
+      GetSystemTimeAsFileTime: { args: [FFIType.ptr], returns: FFIType.void },
+      GetConsoleProcessList: { args: [FFIType.ptr, FFIType.u32], returns: FFIType.u32 },
       GetLastError: { args: [], returns: FFIType.u32 },
     }).symbols;
   } catch {
@@ -62,12 +68,13 @@ function win() {
   return k32;
 }
 
-/** Active jobs indexed by the followed child's PID. */
+/** Active jobs indexed by the followed child's PID: `{ handle, marks: Set<string> }`. */
 const jobs = new Map();
 /**
- * Released children whose jobs were not empty at release. With `KILL_ON_JOB_CLOSE`, closing
- * the handle early would kill what a finished step left behind (e.g. `cmd /c start /B worker`);
- * keep it until the job empties or the root ends.
+ * Released children whose jobs were not empty (or could not be read) at release.
+ * With `KILL_ON_JOB_CLOSE`, closing the handle early would kill what a finished step
+ * left behind (e.g. `cmd /c start /B worker`); keep it until confirmed empty, its scope
+ * mark times out, or the root ends.
  */
 const keptJobs = new Set();
 
@@ -75,11 +82,89 @@ function isValidHandle(h) {
   return h !== 0n && h !== INVALID_HANDLE_VALUE;
 }
 
-/** Does this process currently have a console window (true in terminals & ConPTY, false with CREATE_NO_WINDOW)? */
+function sleepSync(ms) {
+  if (globalThis.Bun) Bun.sleepSync(ms);
+  else Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/** Current system time as a Windows 100-ns FILETIME `bigint`, or `null` when unavailable. */
+export function currentWindowsFiletime() {
+  const api = win();
+  if (!api) return null;
+  const buf = new Uint8Array(8);
+  api.GetSystemTimeAsFileTime(buf);
+  return new DataView(buf.buffer).getBigUint64(0, true);
+}
+
+/**
+ * Does this process have a console attached?
+ * Uses `GetConsoleProcessList` (> 0) rather than `GetConsoleWindow()`, because a hidden
+ * console (`CREATE_NO_WINDOW`, as CI runners use) has no window (`hwnd=0`) yet still
+ * receives `GenerateConsoleCtrlEvent`. Returns `false` only for `DETACHED_PROCESS` / no console.
+ */
 export function hasWindowsConsole() {
   const api = win();
   if (!api) return false;
-  return api.GetConsoleWindow() !== 0n;
+  const buf = new Uint32Array(8);
+  return api.GetConsoleProcessList(buf, buf.length) > 0;
+}
+
+/**
+ * Pure BFS descendant filter using parent PID and process creation time (`FILETIME`).
+ * Prevents pulling an unrelated process into our Job Object after Windows reuses a PID:
+ * a candidate child is accepted ONLY if both its own and its parent's creation times are
+ * readable (`!== null`) and `kid.createdAt >= parentCreatedAt`, at every level of the walk.
+ *
+ * @param {number} rootPid
+ * @param {bigint | null} rootCreatedAt
+ * @param {Array<{ pid: number, ppid: number, createdAt: bigint | null }>} entries
+ * @returns {number[]}
+ */
+export function selectDescendants(rootPid, rootCreatedAt, entries) {
+  if (rootCreatedAt === null || rootCreatedAt === undefined) return [];
+  const childrenByParent = new Map();
+  for (const entry of entries) {
+    if (!entry || entry.pid <= 0 || entry.ppid <= 0) continue;
+    let list = childrenByParent.get(entry.ppid);
+    if (!list) {
+      list = [];
+      childrenByParent.set(entry.ppid, list);
+    }
+    list.push(entry);
+  }
+  const selected = [];
+  const seen = new Set([rootPid]);
+  const queue = [{ pid: rootPid, createdAt: rootCreatedAt }];
+  while (queue.length > 0) {
+    const parent = queue.shift();
+    if (parent.createdAt === null || parent.createdAt === undefined) continue;
+    const kids = childrenByParent.get(parent.pid);
+    if (!kids) continue;
+    for (const kid of kids) {
+      if (seen.has(kid.pid)) continue;
+      if (kid.createdAt === null || kid.createdAt === undefined) continue;
+      if (kid.createdAt < parent.createdAt) continue;
+      seen.add(kid.pid);
+      selected.push(kid.pid);
+      queue.push({ pid: kid.pid, createdAt: kid.createdAt });
+    }
+  }
+  return selected;
+}
+
+function readCreatedAt(api, pid) {
+  const h = api.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+  if (!isValidHandle(h)) return null;
+  try {
+    const c = new Uint8Array(8);
+    const e = new Uint8Array(8);
+    const k = new Uint8Array(8);
+    const u = new Uint8Array(8);
+    if (api.GetProcessTimes(h, c, e, k, u) === 0) return null;
+    return new DataView(c.buffer).getBigUint64(0, true);
+  } finally {
+    api.CloseHandle(h);
+  }
 }
 
 function queryJobPids(api, job) {
@@ -134,51 +219,39 @@ function onlyCmdLeft(api, pids) {
   return pids.every((pid) => isCmdExe(api, pid));
 }
 
-function assignDescendantsViaToolhelp(api, job, rootPid) {
+function assignDescendantsViaToolhelp(api, job, rootPid, rootCreatedAt) {
+  if (rootCreatedAt === null || rootCreatedAt === undefined) return 0;
   const snap = api.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-  if (!isValidHandle(snap)) return;
+  if (!isValidHandle(snap)) return 0;
+  const raw = [];
   try {
     // PROCESSENTRY32W on 64-bit Windows (ARM64 and x64): 568 bytes,
     // th32ProcessID @ 8, th32ParentProcessID @ 32.
     const entry = new Uint8Array(568);
     const view = new DataView(entry.buffer);
     view.setUint32(0, 568, true);
-    const children = new Map();
     let ok = api.Process32FirstW(snap, entry);
     while (ok !== 0) {
       const pid = view.getUint32(8, true);
       const ppid = view.getUint32(32, true);
-      if (pid > 0 && ppid > 0) {
-        let list = children.get(ppid);
-        if (!list) {
-          list = [];
-          children.set(ppid, list);
-        }
-        list.push(pid);
-      }
+      if (pid > 0 && ppid > 0) raw.push({ pid, ppid });
       view.setUint32(0, 568, true);
       ok = api.Process32NextW(snap, entry);
-    }
-    const seen = new Set([rootPid]);
-    const queue = [rootPid];
-    while (queue.length > 0) {
-      const cur = queue.shift();
-      const kids = children.get(cur);
-      if (!kids) continue;
-      for (const kid of kids) {
-        if (seen.has(kid)) continue;
-        seen.add(kid);
-        queue.push(kid);
-        const h = api.OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, kid);
-        if (isValidHandle(h)) {
-          api.AssignProcessToJobObject(job, h);
-          api.CloseHandle(h);
-        }
-      }
     }
   } finally {
     api.CloseHandle(snap);
   }
+  const entries = raw.map(({ pid, ppid }) => ({ pid, ppid, createdAt: readCreatedAt(api, pid) }));
+  const descendants = selectDescendants(rootPid, rootCreatedAt, entries);
+  let assignedCount = 0;
+  for (const kid of descendants) {
+    const h = api.OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, kid);
+    if (isValidHandle(h)) {
+      if (api.AssignProcessToJobObject(job, h) !== 0) assignedCount += 1;
+      api.CloseHandle(h);
+    }
+  }
+  return assignedCount;
 }
 
 function closeJob(api, job) {
@@ -189,30 +262,93 @@ function closeJob(api, job) {
   }
 }
 
-function terminateAndClose(api, job, code = 1) {
-  try {
-    api.TerminateJobObject(job, code);
-  } finally {
-    closeJob(api, job);
+function isConfirmedEmpty(api, job) {
+  const pids = queryJobPids(api, job);
+  return pids !== null && pids.length === 0;
+}
+
+async function terminateAndWaitAsync(api, entries, code = 1) {
+  if (entries.length === 0) return;
+  for (const entry of entries) {
+    try {
+      api.TerminateJobObject(entry.handle, code);
+    } catch {
+      // Handle may already have failed
+    }
   }
+  const deadline = Date.now() + WIN_KILL_MAX_WAIT;
+  let pending = [...entries];
+  while (pending.length > 0 && Date.now() < deadline) {
+    const next = [];
+    for (const entry of pending) {
+      if (isConfirmedEmpty(api, entry.handle)) closeJob(api, entry.handle);
+      else next.push(entry);
+    }
+    pending = next;
+    if (pending.length > 0) {
+      await new Promise((resolve) => setTimeout(resolve, WIN_KILL_POLL));
+    }
+  }
+  for (const entry of pending) closeJob(api, entry.handle);
+}
+
+function terminateAndWaitSync(api, entries, code = 1) {
+  if (entries.length === 0) return;
+  for (const entry of entries) {
+    try {
+      api.TerminateJobObject(entry.handle, code);
+    } catch {
+      // Handle may already have failed
+    }
+  }
+  const deadline = Date.now() + WIN_KILL_MAX_WAIT;
+  let pending = [...entries];
+  while (pending.length > 0 && Date.now() < deadline) {
+    const next = [];
+    for (const entry of pending) {
+      if (isConfirmedEmpty(api, entry.handle)) closeJob(api, entry.handle);
+      else next.push(entry);
+    }
+    pending = next;
+    if (pending.length > 0) sleepSync(WIN_KILL_POLL);
+  }
+  for (const entry of pending) closeJob(api, entry.handle);
 }
 
 function pruneKept(api) {
-  for (const job of [...keptJobs]) {
-    const pids = queryJobPids(api, job);
-    if (!pids || pids.length === 0) {
-      keptJobs.delete(job);
-      closeJob(api, job);
+  for (const entry of [...keptJobs]) {
+    // Unknown (null) is NOT empty: keep the handle so KILL_ON_JOB_CLOSE cannot kill live orphans.
+    if (isConfirmedEmpty(api, entry.handle)) {
+      keptJobs.delete(entry);
+      closeJob(api, entry.handle);
     }
+  }
+}
+
+function addMarks(targetSet, marks) {
+  if (!marks) return;
+  if (typeof marks === 'string') {
+    if (marks) targetSet.add(marks);
+    return;
+  }
+  for (const m of marks) {
+    if (m) targetSet.add(m);
   }
 }
 
 /**
  * Attaches a followed child to its own Job Object (`KILL_ON_JOB_CLOSE | BREAKAWAY_OK`).
- * Closes the start-to-assign race with one Toolhelp descendant snapshot.
+ * Closes the start-to-assign race with one Toolhelp + `GetProcessTimes` descendant snapshot.
+ * If the child exited before assignment (fast shim), still runs the descendant pass using
+ * `spawnedAt` and keeps the job if any descendant was captured.
  */
-export function followOnWindows(pid) {
-  if (!pid || jobs.has(pid)) return false;
+export function followOnWindows(pid, marks = null, spawnedAt = null) {
+  if (!pid) return false;
+  const existing = jobs.get(pid);
+  if (existing) {
+    addMarks(existing.marks, marks);
+    return true;
+  }
   const api = win();
   if (!api) return false;
   const job = api.CreateJobObjectW(null, null);
@@ -224,48 +360,60 @@ export function followOnWindows(pid) {
     closeJob(api, job);
     return false;
   }
-  const proc = api.OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
-  if (!isValidHandle(proc)) {
+  let assigned = 0;
+  let rootCreatedAt = spawnedAt;
+  const proc = api.OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+  if (isValidHandle(proc)) {
+    const c = new Uint8Array(8);
+    const e = new Uint8Array(8);
+    const k = new Uint8Array(8);
+    const u = new Uint8Array(8);
+    if (api.GetProcessTimes(proc, c, e, k, u) !== 0) {
+      rootCreatedAt = new DataView(c.buffer).getBigUint64(0, true);
+    }
+    assigned = api.AssignProcessToJobObject(job, proc);
+    api.CloseHandle(proc);
+  }
+  const descAssigned = assignDescendantsViaToolhelp(api, job, pid, rootCreatedAt);
+  if (assigned === 0 && descAssigned === 0) {
     closeJob(api, job);
     return false;
   }
-  const assigned = api.AssignProcessToJobObject(job, proc);
-  api.CloseHandle(proc);
-  if (assigned === 0) {
-    closeJob(api, job);
-    return false;
+  const markSet = new Set();
+  addMarks(markSet, marks);
+  const entry = { handle: job, marks: markSet };
+  if (assigned !== 0) {
+    jobs.set(pid, entry);
+  } else {
+    // Fast shim already exited, but its descendants were captured into this job.
+    keptJobs.add(entry);
   }
-  jobs.set(pid, job);
-  // Close the gap between child start and job assignment by catching any fast descendants once.
-  assignDescendantsViaToolhelp(api, job, pid);
   return true;
 }
 
 /**
- * Releases a child's job handle when that child finishes. If empty, closes it immediately;
- * otherwise keeps it alive until empty or the root ends (preserving G2).
+ * Releases a child's job handle when that child finishes. Closes it ONLY when confirmed empty;
+ * if non-empty or unreadable (`null`), keeps it alive until empty, its mark times out, or root ends.
  */
 export function releaseOnWindows(pid) {
   const api = win();
   if (!api) return;
-  const job = jobs.get(pid);
-  if (job !== undefined) {
+  const entry = jobs.get(pid);
+  if (entry !== undefined) {
     jobs.delete(pid);
-    const pids = queryJobPids(api, job);
-    if (!pids || pids.length === 0) closeJob(api, job);
-    else keptJobs.add(job);
+    if (isConfirmedEmpty(api, entry.handle)) closeJob(api, entry.handle);
+    else keptJobs.add(entry);
   }
   if (keptJobs.size > 0) pruneKept(api);
 }
 
-/** Returns true if any active or kept job still has live processes. */
+/** Returns true if any active or kept job is non-empty (or unreadable). */
 export function hasLiveWindowsJobs() {
   const api = win();
   if (!api) return false;
   if (keptJobs.size > 0) pruneKept(api);
-  for (const job of jobs.values()) {
-    const pids = queryJobPids(api, job);
-    if (pids && pids.length > 0) return true;
+  for (const entry of jobs.values()) {
+    if (!isConfirmedEmpty(api, entry.handle)) return true;
   }
   return keptJobs.size > 0;
 }
@@ -289,26 +437,40 @@ function taskkillSync(pid) {
   builtin('node:child_process').spawnSync('taskkill', TASKKILL(pid), { stdio: 'ignore', windowsHide: true });
 }
 
-function takeTargets(roots, whole) {
+function takeTargets(roots, { whole = false, mark = null } = {}) {
   const targetJobs = new Set();
   const fallbackPids = [];
   for (const root of roots) {
-    const job = jobs.get(root.pid);
-    if (job !== undefined) {
+    const entry = jobs.get(root.pid);
+    if (entry !== undefined) {
       jobs.delete(root.pid);
-      targetJobs.add(job);
+      targetJobs.add(entry);
     } else if (!root.ended && root.pid) {
       fallbackPids.push(root.pid);
     }
   }
-  if (whole) {
-    for (const [pid, job] of [...jobs.entries()]) {
-      jobs.delete(pid);
-      targetJobs.add(job);
+  if (mark) {
+    for (const [pid, entry] of [...jobs.entries()]) {
+      if (entry.marks.has(mark)) {
+        jobs.delete(pid);
+        targetJobs.add(entry);
+      }
     }
-    for (const job of [...keptJobs]) {
-      keptJobs.delete(job);
-      targetJobs.add(job);
+    for (const entry of [...keptJobs]) {
+      if (entry.marks.has(mark)) {
+        keptJobs.delete(entry);
+        targetJobs.add(entry);
+      }
+    }
+  }
+  if (whole) {
+    for (const [pid, entry] of [...jobs.entries()]) {
+      jobs.delete(pid);
+      targetJobs.add(entry);
+    }
+    for (const entry of [...keptJobs]) {
+      keptJobs.delete(entry);
+      targetJobs.add(entry);
     }
   }
   return { targetJobs, fallbackPids };
@@ -325,20 +487,22 @@ function isAliveWin(pid) {
 
 /**
  * Ends Windows process trees.
- * - Without `heard` (`timeout:`, normal end, `endChildren`): terminates each job immediately.
+ * - Without `heard` (`timeout:`, normal end, `endChildren`): terminates each job immediately
+ *   and polls until empty (max ~1 s) before closing handles.
  * - With `heard` (Ctrl+C, `SIGBREAK`, or `SIGHUP` from `CTRL_CLOSE_EVENT`): waits up to `grace`
- *   (capped below the 5 s OS `CTRL_CLOSE_EVENT` limit), honors `hurry.now`, and terminates any
- *   job where only `cmd.exe` remains for two consecutive polls.
+ *   (capped below the 5 s OS `CTRL_CLOSE_EVENT` limit), honors `hurry.now`, treats unreadable PID
+ *   lists (`null`) as still running until grace expires, and terminates any job where only
+ *   `cmd.exe` remains for two consecutive polls.
  */
-export async function endOnWindows(roots, { grace = 5000, heard = false, hurry = {}, signalName = null, speakers = () => [], whole = false } = {}) {
+export async function endOnWindows(roots, { grace = 5000, heard = false, hurry = {}, signalName = null, speakers = () => [], mark = null, whole = false } = {}) {
   const api = win();
   if (!api) {
     await Promise.all(roots.filter((root) => !root.ended).map((root) => taskkill(root.pid)));
     return;
   }
-  const { targetJobs, fallbackPids } = takeTargets(roots, whole);
+  const { targetJobs, fallbackPids } = takeTargets(roots, { whole, mark });
   if (!heard) {
-    for (const job of targetJobs) terminateAndClose(api, job, 1);
+    await terminateAndWaitAsync(api, [...targetJobs], 1);
     await Promise.all(fallbackPids.map((pid) => taskkill(pid)));
     return;
   }
@@ -355,12 +519,22 @@ export async function endOnWindows(roots, { grace = 5000, heard = false, hurry =
     const hurried = hurry.now === true;
     const expired = hurried || elapsed >= effectiveGrace;
     const activeSpeakers = new Set(typeof speakers === 'function' ? speakers() : []);
-    for (const job of [...targetJobs]) {
-      const pids = queryJobPids(api, job);
-      if (!pids || pids.length === 0) {
-        targetJobs.delete(job);
-        cmdOnlyStreak.delete(job);
-        closeJob(api, job);
+    const toTerminate = [];
+    for (const entry of [...targetJobs]) {
+      const pids = queryJobPids(api, entry.handle);
+      if (pids === null) {
+        // Unknown is NOT empty: wait until grace expires or hurry arrives before terminating.
+        if (expired) {
+          targetJobs.delete(entry);
+          cmdOnlyStreak.delete(entry);
+          toTerminate.push(entry);
+        }
+        continue;
+      }
+      if (pids.length === 0) {
+        targetJobs.delete(entry);
+        cmdOnlyStreak.delete(entry);
+        closeJob(api, entry.handle);
         continue;
       }
       // Nested coordination: give an active inner speaker inside this job a short cushion
@@ -368,25 +542,28 @@ export async function endOnWindows(roots, { grace = 5000, heard = false, hurry =
       const hasActiveSpeaker = !hurried && activeSpeakers.size > 0 && pids.some((pid) => activeSpeakers.has(pid));
       const jobExpired = hurried || elapsed >= (hasActiveSpeaker ? speakerCushion : effectiveGrace);
       if (jobExpired) {
-        targetJobs.delete(job);
-        cmdOnlyStreak.delete(job);
-        terminateAndClose(api, job, WIN_EXIT_CTRL);
+        targetJobs.delete(entry);
+        cmdOnlyStreak.delete(entry);
+        toTerminate.push(entry);
         continue;
       }
       // Change 6: only terminate `cmd.exe` stuck on "Terminate batch job (Y/N)?" after two
       // consecutive polls following a console signal (between batch commands cmd.exe is briefly alone).
       if (onlyCmdLeft(api, pids)) {
-        const streak = (cmdOnlyStreak.get(job) ?? 0) + 1;
+        const streak = (cmdOnlyStreak.get(entry) ?? 0) + 1;
         if (streak >= 2) {
-          targetJobs.delete(job);
-          cmdOnlyStreak.delete(job);
-          terminateAndClose(api, job, WIN_EXIT_CTRL);
+          targetJobs.delete(entry);
+          cmdOnlyStreak.delete(entry);
+          toTerminate.push(entry);
         } else {
-          cmdOnlyStreak.set(job, streak);
+          cmdOnlyStreak.set(entry, streak);
         }
       } else {
-        cmdOnlyStreak.set(job, 0);
+        cmdOnlyStreak.set(entry, 0);
       }
+    }
+    if (toTerminate.length > 0) {
+      await terminateAndWaitAsync(api, toTerminate, WIN_EXIT_CTRL);
     }
     remainingFallbacks = remainingFallbacks.filter((pid) => isAliveWin(pid));
     if (expired && remainingFallbacks.length > 0) {
@@ -399,14 +576,14 @@ export async function endOnWindows(roots, { grace = 5000, heard = false, hurry =
   }
 }
 
-/** Synchronous teardown on `process.exit`: terminates all target jobs (and kept jobs when `whole`). */
-export function endOnWindowsNow(roots, { whole = false } = {}) {
+/** Synchronous teardown on `process.exit`: terminates all target jobs and waits until empty (max ~1 s). */
+export function endOnWindowsNow(roots, { whole = false, mark = null } = {}) {
   const api = win();
   if (!api) {
     for (const root of roots) if (!root.ended) taskkillSync(root.pid);
     return;
   }
-  const { targetJobs, fallbackPids } = takeTargets(roots, whole);
-  for (const job of targetJobs) terminateAndClose(api, job, 1);
+  const { targetJobs, fallbackPids } = takeTargets(roots, { whole, mark });
+  terminateAndWaitSync(api, [...targetJobs], 1);
   for (const pid of fallbackPids) taskkillSync(pid);
 }

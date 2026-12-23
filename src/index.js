@@ -15,5 +15,5 @@ export default async function endTree(child, { grace = GRACE } = {}) {
 
 export { SPEC } from './constants.js';
 export { GRACE } from './end-trees.js';
-export { backend, hasWindowsConsole, windowsJobStats } from './machine.js';
+export { backend, hasWindowsConsole, selectDescendants, windowsJobStats } from './machine.js';
 export { Run, armRoot, atEnd, childEnv, endChildren, follow, guard, guardNoMore, marks, newMark } from './program.js';

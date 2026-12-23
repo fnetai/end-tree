@@ -873,4 +873,21 @@ finally:
     expect(fs.existsSync(outFile)).toBe(true);
     expect(fs.readFileSync(outFile, 'utf8')).toBe('finally\n');
   }, 15_000);
+
+  test('selectDescendants rejects PID-reused strangers and unreadable creation times across all BFS levels', async () => {
+    const { selectDescendants } = await import(END_TREE);
+    const entries = [
+      // Root 100 created at t=1000
+      { pid: 200, ppid: 100, createdAt: 1001n }, // real child
+      { pid: 201, ppid: 100, createdAt: 999n },  // PID-reused stranger (older than root!)
+      { pid: 202, ppid: 100, createdAt: null },  // unreadable creation time -> skip
+      { pid: 300, ppid: 200, createdAt: 1005n }, // real grandchild
+      { pid: 301, ppid: 200, createdAt: 1000n }, // older than parent 200 (1001n) -> skip
+      { pid: 302, ppid: 201, createdAt: 5000n }, // below rejected stranger 201 -> MUST NOT be taken
+      { pid: 303, ppid: 202, createdAt: 5000n }, // below unreadable 202 -> MUST NOT be taken
+      { pid: 400, ppid: 300, createdAt: 1005n }, // equal timestamp (>=) allowed
+    ];
+    expect(selectDescendants(100, 1000n, entries)).toEqual([200, 300, 400]);
+    expect(selectDescendants(100, null, entries)).toEqual([]);
+  });
 });

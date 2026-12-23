@@ -4,7 +4,7 @@
  */
 import { SPEC } from './constants.js';
 import { GRACE, endTree, endTreeNow, endings } from './end-trees.js';
-import { followOnWindows, hasLiveWindowsJobs, ignores, isForeground, knowsOrigins, readTable, releaseOnWindows, startOf } from './machine.js';
+import { currentWindowsFiletime, followOnWindows, hasLiveWindowsJobs, ignores, isForeground, knowsOrigins, readTable, releaseOnWindows, startOf } from './machine.js';
 import { Tree } from './tree.js';
 
 const builtin = (name) => process.getBuiltinModule(`node:${name}`);
@@ -392,14 +392,24 @@ function watchSpawns() {
     const errorMonitor = builtin('events')?.errorMonitor;
     dc.tracingChannel('child_process.spawn').subscribe({
       start(message) {
-        if (message?.process) spawnMeta.set(message.process, { detached: message.options?.detached === true });
+        if (message?.process) {
+          const rawEnv = message.options?.env;
+          const envRuns = rawEnv?.[SPEC.FNET_RUNS_ENV] ?? process.env[SPEC.FNET_RUNS_ENV] ?? '';
+          const envMarks = envRuns ? String(envRuns).split(SPEC.FNET_RUNS_SEP).filter(Boolean) : [];
+          spawnMeta.set(message.process, {
+            detached: message.options?.detached === true,
+            marks: envMarks,
+            spawnedAt: isWin() ? currentWindowsFiletime() : null,
+          });
+        }
       },
       end(message) {
         const child = message?.process;
-        if (!child || spawnMeta.get(child)?.detached === true) return;
+        const meta = child ? spawnMeta.get(child) : null;
+        if (!child || meta?.detached === true) return;
         ownChildren.add(child);
         done = false;
-        if (child.pid) followOnWindows(child.pid);
+        if (child.pid) followOnWindows(child.pid, meta?.marks, meta?.spawnedAt ?? null);
         listen();
         const doneOne = () => {
           child.off?.('exit', doneOne);
@@ -511,14 +521,19 @@ export function atEnd(clean) {
  *   left behind may still hold its output, and whoever reads that waits for it.
  * - `blind`: called when it has to end and the machine does not say what is below it.
  */
-export function follow(child, { grace = GRACE, mark: step = null, group = false, ours = false, hold = false, blind: onBlind, starts = null } = {}) {
+export function follow(child, { grace = GRACE, mark: step = null, marks: extraMarks = null, group = false, ours = false, hold = false, blind: onBlind, starts = null } = {}) {
   const release = () => forget(child);
   if (!child.pid) return release; // It did not start, and says so itself
   child[OURS] = ours;
   lastGrace = grace;
   recordGrace(grace);
   done = false;
-  followOnWindows(child.pid);
+  const meta = spawnMeta.get(child);
+  const mergedMarks = new Set();
+  if (step) mergedMarks.add(step);
+  if (extraMarks) for (const m of extraMarks) if (m) mergedMarks.add(m);
+  if (meta?.marks) for (const m of meta.marks) if (m) mergedMarks.add(m);
+  followOnWindows(child.pid, mergedMarks, meta?.spawnedAt ?? null);
   const root = rootOf(child, group);
   running.set(child, { grace, mark: step, blind: onBlind, root, starts, seen: knowsOrigins() ? new Tree({ roots: [root], allGroups: shared.groups }) : null });
   if (group) shared.groups.add(child.pid);
@@ -566,7 +581,7 @@ export async function endChildren(children, { grace = GRACE, mark: step = null, 
   if (silent) for (const child of children) child.removeAllListeners();
   watchExit();
   listen();
-  const ended = endTree(treeOf(children, { mark: step, starts: [...starts] }), { grace, told: shared.told, speakers, hurry: shared.hurry, blind: blind(children) });
+  const ended = endTree(treeOf(children, { mark: step, starts: [...starts] }), { grace, mark: step, told: shared.told, speakers, hurry: shared.hurry, blind: blind(children) });
   // Told to end meanwhile, the program waits for these as well: their shells may be gone, and only this end
   // knows what was below them.
   const kept = ended.catch(() => {});

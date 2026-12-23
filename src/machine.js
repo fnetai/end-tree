@@ -128,7 +128,7 @@ export function signal(pid, name) {
   }
 }
 
-export { endOnWindows, endOnWindowsNow, followOnWindows, hasLiveWindowsJobs, hasWindowsConsole, releaseOnWindows, windowsJobStats } from './windows.js';
+export { currentWindowsFiletime, endOnWindows, endOnWindowsNow, followOnWindows, hasLiveWindowsJobs, hasWindowsConsole, releaseOnWindows, selectDescendants, windowsJobStats } from './windows.js';
 
 function fgFromProc() {
   try {

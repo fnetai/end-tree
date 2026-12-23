@@ -210,16 +210,72 @@ describe.skipIf(!isWin)('end-tree Windows Job Objects (#527)', () => {
     expect(ms).toBeLessThan(1500);
   }, 15_000);
 
-  test('hasWindowsConsole() returns false under windowsHide / CREATE_NO_WINDOW', async () => {
-    const out = path.join(dir, 'noconsole.txt');
-    const probe = path.join(dir, 'noconsole.mjs');
+  test('hasWindowsConsole() is true under CREATE_NO_WINDOW and false under DETACHED_PROCESS', async () => {
+    const outNoWin = path.join(dir, 'nowin.txt');
+    const outDet = path.join(dir, 'det.txt');
+    const probe = path.join(dir, 'console-probe.mjs');
     fs.writeFileSync(probe, `
       import fs from 'node:fs';
       import { hasWindowsConsole } from ${q(END_TREE)};
-      fs.writeFileSync(${q(out)}, String(hasWindowsConsole()));
+      fs.writeFileSync(process.argv[2], String(hasWindowsConsole()));
     `);
-    const c = spawn(process.execPath, [probe], { stdio: 'ignore', windowsHide: true });
-    await new Promise((r) => c.once('exit', r));
-    expect(fs.readFileSync(out, 'utf8').trim()).toBe('false');
-  }, 15_000);
+    const c1 = spawn(process.execPath, [probe, outNoWin], { stdio: 'ignore', windowsHide: true });
+    await new Promise((r) => c1.once('exit', r));
+    expect(fs.readFileSync(outNoWin, 'utf8').trim()).toBe('true');
+
+    // DETACHED_PROCESS = 0x00000008 via tiny Rust helper (node:child_process has no DETACHED_PROCESS-only flag).
+    const rs = path.join(dir, 'det_spawn.rs');
+    const exe = path.join(dir, 'det_spawn.exe');
+    fs.writeFileSync(rs, `
+      use std::os::windows::process::CommandExt;
+      fn main() {
+        let a: Vec<String> = std::env::args().collect();
+        let mut c = std::process::Command::new(&a[1]).args(&a[2..]).creation_flags(0x0000_0008).spawn().unwrap();
+        let _ = c.wait();
+      }
+    `);
+    const rc = spawnSync('rustc', [rs, '-o', exe], { encoding: 'utf8' });
+    expect(rc.status, rc.stderr).toBe(0);
+    const r2 = spawnSync(exe, [process.execPath, probe, outDet], { encoding: 'utf8' });
+    expect(r2.status, r2.stderr).toBe(0);
+    expect(fs.readFileSync(outDet, 'utf8').trim()).toBe('false');
+  }, 30_000);
+
+  test('endChildren with mark sweeps keptJobs of an ended command in that scope while preserving outside scopes', async () => {
+    const { follow, endChildren, newMark } = await import(END_TREE);
+    const outReady = path.join(dir, 'scope-out.ready');
+    const inReady = path.join(dir, 'scope-in.ready');
+    const worker = path.join(dir, 'scope-worker.mjs');
+    fs.writeFileSync(worker, `
+      import fs from 'node:fs';
+      fs.writeFileSync(process.argv[2], String(process.pid));
+      setTimeout(() => {}, 30000);
+    `);
+    const outMark = newMark();
+    const inMark = newMark();
+    const cOut = spawn('cmd.exe', ['/c', 'start', '""', '/B', process.execPath, worker, outReady], { stdio: 'ignore', windowsHide: true });
+    const cOutExit = new Promise((r) => cOut.once('exit', r));
+    follow(cOut, { mark: outMark, marks: [outMark] });
+    const outPid = Number(await waitForFile(outReady));
+    started.add(outPid);
+    await cOutExit;
+
+    const cIn = spawn('cmd.exe', ['/c', 'start', '""', '/B', process.execPath, worker, inReady], { stdio: 'ignore', windowsHide: true });
+    const cInExit = new Promise((r) => cIn.once('exit', r));
+    follow(cIn, { mark: inMark, marks: [inMark] });
+    const inPid = Number(await waitForFile(inReady));
+    started.add(inPid);
+    await cInExit;
+
+    expect(alive(outPid)).toBe(true);
+    expect(alive(inPid)).toBe(true);
+
+    // Timeout on inner scope ends inPid (even though cIn already exited!) while outPid lives on.
+    await endChildren([], { mark: inMark, silent: false });
+    expect(alive(inPid)).toBe(false);
+    expect(alive(outPid)).toBe(true);
+
+    await endChildren([], { mark: outMark, silent: false });
+    expect(alive(outPid)).toBe(false);
+  }, 20_000);
 });

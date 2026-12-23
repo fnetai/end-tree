@@ -139,6 +139,7 @@ export async function endTree(tree, options) {
         hurry: options?.hurry,
         signalName: options?.signalName,
         speakers: options?.speakers,
+        mark: options?.mark ?? null,
         whole: options?.whole === true,
       });
       return;
@@ -161,7 +162,7 @@ function block(ms) {
 /** The same in the moment in which the program is leaving (`process.exit`): returns when nothing of it is left. */
 export function endTreeNow(tree, options) {
   if (process.platform === 'win32') {
-    endOnWindowsNow(tree.roots, { whole: options?.whole === true });
+    endOnWindowsNow(tree.roots, { whole: options?.whole === true, mark: options?.mark ?? null });
     return;
   }
   const all = steps(tree, options);
