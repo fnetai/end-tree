@@ -1,6 +1,6 @@
 npm-default:
   type: npm
   enabled: true
-  version: "0.3.0-0"
+  version: "0.3.0"
   params:
     name: "@fnet/end-tree"
