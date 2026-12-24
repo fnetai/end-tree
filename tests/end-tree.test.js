@@ -256,12 +256,71 @@ posix('the program is the root: what its commands started ends with it, however 
   }, 30_000);
 
   test('also by a signal while no command runs', async () => {
-    const ways = [['SIGTERM', (child) => child.kill('SIGTERM')], ['SIGINT', (child) => process.kill(-child.pid, 'SIGINT')]]; // Ctrl+C goes to everybody
-    for (const [sig, tell] of ways) {
-      const back = program(200);
-      const { by, left, ms } = await ends(`follow(sh(${q(`${back.command} & true`)}), {}); await sleep(4000);`, [back], async (child) => { await Bun.sleep(600); tell(child); });
-      expect({ by, left, inTime: ms < 3000, tidy: back.heard().at(-1) }).toEqual({ by: sig, left: 0, inTime: true, tidy: 'tidy' });
-    }
+    const back1 = program(200);
+    const sigterm = await ends(`follow(sh(${q(`${back1.command} & true`)}), {}); await sleep(4000);`, [back1], async (child) => { await Bun.sleep(600); child.kill('SIGTERM'); });
+    expect({ by: sigterm.by, left: sigterm.left, inTime: sigterm.ms < 3000, tidy: back1.heard().at(-1) }).toEqual({ by: 'SIGTERM', left: 0, inTime: true, tidy: 'tidy' });
+
+    // Real PTY Ctrl+C (0x03) so the process and its background child are in the terminal foreground group.
+    const back2 = program(200);
+    const file = path.join(dir, `script-pty-${++n}.mjs`);
+    fs.writeFileSync(file, `${PRELUDE}follow(sh(${q(`${back2.command} & true`)}), {}); await sleep(4000);`);
+    const rcFile = path.join(dir, `pty-rc-${n}`);
+    const ptyPy = path.join(dir, `pty-ctrlc-${n}.py`);
+    fs.writeFileSync(ptyPy, `
+import errno, fcntl, os, pty, select, shlex, subprocess, sys, termios, time
+cmd, ready, rc_file = sys.argv[1], sys.argv[2], sys.argv[3]
+master, slave = pty.openpty()
+env = dict(os.environ)
+env["PS1"] = "__READY__\\n"
+env["HISTFILE"] = "/dev/null"
+proc = subprocess.Popen(["bash", "--norc", "--noprofile", "-i"], stdin=slave, stdout=slave, stderr=slave, env=env, start_new_session=True, close_fds=True)
+os.close(slave)
+fcntl.fcntl(master, fcntl.F_SETFL, fcntl.fcntl(master, fcntl.F_GETFL) | os.O_NONBLOCK)
+buf = b""
+def drain(dur=0.1):
+    global buf
+    end = time.monotonic() + dur
+    while time.monotonic() < end:
+        r, _, _ = select.select([master], [], [], 0.02)
+        if not r: continue
+        try:
+            d = os.read(master, 65536)
+            if not d: break
+            buf += d
+        except OSError as e:
+            if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK): continue
+            break
+t0 = time.monotonic()
+while b"__READY__" not in buf and time.monotonic() - t0 < 5.0:
+    drain(0.05)
+os.write(master, f"set -m; PROMPT_COMMAND='__rc=$?; if [ -f {shlex.quote(rc_file)}.go ]; then printf %d $__rc > {shlex.quote(rc_file)}; fi'\\n".encode())
+drain(0.15)
+os.write(master, f"touch {shlex.quote(rc_file)}.go; {cmd}\\n".encode())
+t_ready = time.monotonic()
+while not (os.path.exists(ready) and os.path.getsize(ready) > 0) and time.monotonic() - t_ready < 5.0:
+    drain(0.05)
+time.sleep(0.6)
+t_sig = time.monotonic()
+os.write(master, b"\\x03")
+while not os.path.exists(rc_file) and time.monotonic() - t_sig < 5.0:
+    drain(0.05)
+elapsed = int((time.monotonic() - t_sig) * 1000)
+rc = int(open(rc_file).read().strip()) if os.path.exists(rc_file) else -1
+os.write(master, b"exit\\n")
+try: proc.wait(timeout=2)
+except subprocess.TimeoutExpired: proc.kill()
+os.close(master)
+print(f"{rc} {elapsed}")
+`);
+    const ptyRun = Bun.spawnSync(['python3', ptyPy, `${q(process.execPath)} ${q(file)}`, back2.said, rcFile], { stdout: 'pipe', stderr: 'pipe' });
+    expect(ptyRun.exitCode, ptyRun.stderr.toString()).toBe(0);
+    const [rcStr, msStr] = ptyRun.stdout.toString().trim().split(/\s+/);
+    const by = Number(rcStr) === 130 ? 'SIGINT' : Number(rcStr);
+    const ms = Number(msStr);
+    await Bun.sleep(200);
+    const left = alive(back2.pid()) ? 1 : 0;
+    if (left) try { process.kill(back2.pid(), 'SIGKILL'); } catch {}
+    expect({ by, left, inTime: ms < 3000, tidy: back2.heard().at(-1) }).toEqual({ by: 'SIGINT', left: 0, inTime: true, tidy: 'tidy' });
   }, 30_000);
 
   test('and when that has ended by itself, or is not from a command, the program is an ordinary one again', async () => {
@@ -403,7 +462,13 @@ posix('a machine that says less', () => {
     const [one, two] = [program(300), program(300)];
     const { by, left, err } = await ends(`${without('ps')} follow(sh(${q(`exec ${one.command}`)}), { blind: () => console.error('blind') });
       follow(sh(${q(inAShell(two.command))}, { detached: true }), { group: true });`, [one, two], (child) => child.kill('SIGTERM'));
-    expect({ by, left, err, one: one.heard(), two: two.heard() }).toEqual({ by: 'SIGTERM', left: 0, err: 'blind', one: ['TERM', 'tidy'], two: ['TERM', 'tidy'] });
+    if (process.platform === 'darwin') {
+      expect(err).toContain('falling back to ps');
+      expect(err.trim().endsWith('blind')).toBe(true);
+    } else {
+      expect(err).toBe('blind');
+    }
+    expect({ by, left, one: one.heard(), two: two.heard() }).toEqual({ by: 'SIGTERM', left: 0, one: ['TERM', 'tidy'], two: ['TERM', 'tidy'] });
   }, 30_000);
 });
 
@@ -477,3 +542,357 @@ test.skipIf(process.platform !== 'win32')('Windows: the tree ends at once', asyn
   await Bun.sleep(300);
   expect(alive(child.pid)).toBe(false);
 }, 30_000);
+
+// ---- Proof cases for Design I (fnetai/cli#531) ----
+
+posix('Design I proofs (end-tree)', () => {
+  test('Bug A: a second SIGINT >= 500 ms hurries an already-running endChildren()', async () => {
+    const one = program('ignores');
+    const { left, ms, by } = await ends(
+      `const child = sh(${q(inAShell(one.command))});
+       follow(child, { grace: 8000 });
+       await sleep(900);
+       const stopping = endChildren([child], { grace: 8000, silent: false });
+       await sleep(100);
+       process.kill(process.pid, 'SIGINT');
+       await sleep(600);
+       process.kill(process.pid, 'SIGINT');
+       await stopping;`,
+      [one]
+    );
+    expect(left).toBe(0);
+    expect(by).toBe('SIGINT');
+    expect(ms).toBeLessThan(3000);
+  }, 30_000);
+
+  test('Bug B: settle() honors gracefulTimeout > 5 s without truncating at 7 s', async () => {
+    const one = program(7500);
+    const { left, ms, by } = await ends(
+      `const child = sh(${q(inAShell(one.command))});
+       follow(child, { grace: 9000 });
+       await sleep(900);
+       await endChildren([child], { grace: 9000, silent: false });`,
+      [one],
+      async (proc) => {
+        await Bun.sleep(100);
+        proc.kill('SIGTERM');
+      }
+    );
+    expect(left).toBe(0);
+    expect(by).toBe('SIGTERM');
+    expect(one.heard()).toContain('tidy');
+    expect(ms).toBeGreaterThanOrEqual(7000);
+  }, 30_000);
+
+  test('armRoot({ leaves: false }): attaches listener on non-detached node:child_process spawn and releases it when child ends', async () => {
+    const file = path.join(dir, `arm-root-release-${++n}.mjs`);
+    fs.writeFileSync(file, `
+      import { spawn } from 'node:child_process';
+      import { armRoot, backend } from ${q(END_TREE)};
+      armRoot({ leaves: false });
+      const before = process.listenerCount('SIGINT');
+      const child = spawn('/bin/sh', ['-c', 'sleep 0.1'], { stdio: 'ignore' });
+      const during = process.listenerCount('SIGINT');
+      await new Promise((r) => child.on('exit', r));
+      await new Promise((r) => setTimeout(r, 350));
+      const after = process.listenerCount('SIGINT');
+      console.error(JSON.stringify({ before, during, after, backend: backend() }));
+    `);
+    const run = spawn(process.execPath, [file], { stdio: ['ignore', 'ignore', 'pipe'] });
+    let err = '';
+    run.stderr.on('data', (d) => { err += d; });
+    const code = await new Promise((r) => run.once('exit', (c, s) => r(s ?? c)));
+    expect(code).toBe(0);
+    const info = JSON.parse(err.trim().split('\n').pop());
+    expect(info.before).toBe(0);
+    expect(info.during).toBeGreaterThan(0);
+    expect(info.after).toBe(0);
+    expect(info.backend).toBe(process.platform === 'darwin' ? 'kernel' : 'proc');
+  }, 30_000);
+
+  test('armRoot({ leaves: false }): ends bare non-detached node:child_process child on SIGTERM', async () => {
+    const one = program(300);
+    const file = path.join(dir, `arm-root-sigterm-${++n}.mjs`);
+    fs.writeFileSync(file, `
+      import { spawn } from 'node:child_process';
+      import { armRoot } from ${q(END_TREE)};
+      armRoot({ leaves: false });
+      spawn('/bin/sh', ['-c', ${q(inAShell(one.command))}], { stdio: 'ignore' });
+      setTimeout(() => {}, 25000);
+    `);
+    const run = spawn(process.execPath, [file], { stdio: 'ignore' });
+    await one.up();
+    run.kill('SIGTERM');
+    const code = await new Promise((r) => run.once('exit', (c, s) => r(s ?? c)));
+    await Bun.sleep(200);
+    expect(code).toBe('SIGTERM');
+    expect(alive(one.pid())).toBe(false);
+    expect(one.heard()).toContain('TERM');
+  }, 30_000);
+
+  test('armRoot({ leaves: false }): bare node:child_process spawn with detached: true stays alive', async () => {
+    const one = program(300);
+    const file = path.join(dir, `arm-root-detached-${++n}.mjs`);
+    fs.writeFileSync(file, `
+      import { spawn } from 'node:child_process';
+      import { armRoot } from ${q(END_TREE)};
+      armRoot({ leaves: false });
+      const c = spawn('/bin/sh', ['-c', ${q(inAShell(one.command))}], { stdio: 'ignore', detached: true });
+      c.unref();
+      setTimeout(() => process.exit(0), 600);
+    `);
+    const run = spawn(process.execPath, [file], { stdio: 'ignore' });
+    await one.up();
+    await new Promise((r) => run.once('exit', r));
+    await Bun.sleep(200);
+    expect(alive(one.pid())).toBe(true);
+    try { process.kill(one.pid(), 'SIGKILL'); } catch {}
+  }, 30_000);
+
+  test('armRoot({ leaves: false }): preserves user SIGTERM handler', async () => {
+    const file = path.join(dir, `arm-root-own-handler-${++n}.mjs`);
+    fs.writeFileSync(file, `
+      import { armRoot } from ${q(END_TREE)};
+      armRoot({ leaves: false });
+      process.on('SIGTERM', () => { console.error('own-sigterm'); process.exit(42); });
+      setTimeout(() => process.exit(0), 5000);
+    `);
+    const run = spawn(process.execPath, [file], { stdio: ['ignore', 'ignore', 'pipe'] });
+    let err = '';
+    run.stderr.on('data', (d) => { err += d; });
+    await Bun.sleep(200);
+    run.kill('SIGTERM');
+    const code = await new Promise((r) => run.once('exit', (c, s) => r(s ?? c)));
+    expect(code).toBe(42);
+    expect(err.trim()).toBe('own-sigterm');
+  }, 30_000);
+
+  test('endChildren `starts` sweeps macOS SIP-hidden /bin/sleep left by an exited command', async () => {
+    const sleepCmd = systemSleep();
+    const { left } = await ends(
+      `const step = newMark();
+       const starts = new Set();
+       const c = sh(${q(sleepCmd.command)}, { step });
+       follow(c, { mark: step, starts });
+       await sleep(600);
+       await endChildren([], { mark: step, starts, silent: false });
+       there(${q(sleepCmd.said)});`,
+      [sleepCmd]
+    );
+    expect(left).toBe(0);
+  }, 30_000);
+
+  test('SPEC and backend() are exported and compiled --trim binary keeps native backend', async () => {
+    const out = path.join(dir, `trim-check-${++n}`);
+    const entry = path.join(dir, `trim-entry-${n}.mjs`);
+    fs.writeFileSync(entry, `
+      import { spawn } from 'node:child_process';
+      import { SPEC, backend, follow, endChildren } from ${q(END_TREE)};
+      const c = spawn('sleep', ['5'], { stdio: 'ignore' });
+      follow(c);
+      await endChildren([c], { grace: 500 });
+      console.log(JSON.stringify({ grace: SPEC.GRACE, backend: backend() }));
+    `);
+    const build = Bun.spawnSync([process.execPath, 'build', '--compile', '--trim', entry, '--outfile', out]);
+    expect(build.exitCode).toBe(0);
+    const run = Bun.spawnSync([out]);
+    expect(run.exitCode).toBe(0);
+    const parsed = JSON.parse(run.stdout.toString().trim());
+    expect(parsed.grace).toBe(5000);
+    expect(parsed.backend).toBe(process.platform === 'darwin' ? 'kernel' : 'proc');
+  }, 60_000);
+
+  test('armRoot watchSpawns uses errorMonitor so ENOENT in user code still throws loudly', async () => {
+    const file = path.join(dir, `arm-enoent-${++n}.mjs`);
+    fs.writeFileSync(file, `
+      import { spawn } from 'node:child_process';
+      import { armRoot } from ${q(END_TREE)};
+      armRoot({ leaves: false });
+      spawn('/nonexistent-fnet-binary-531', [], { stdio: 'ignore' });
+      setTimeout(() => process.exit(0), 1000);
+    `);
+    const run = spawn(process.execPath, [file], { stdio: ['ignore', 'ignore', 'pipe'] });
+    let err = '';
+    run.stderr.on('data', (d) => { err += d; });
+    const code = await new Promise((r) => run.once('exit', (c, s) => r(s ?? c)));
+    expect(code).not.toBe(0);
+    expect(err).toMatch(/ENOENT/);
+  }, 30_000);
+
+  test('armRoot releases signal listeners even after endAll strips child listeners on a staying program', async () => {
+    const file = path.join(dir, `arm-endall-release-${++n}.mjs`);
+    fs.writeFileSync(file, `
+      import { spawn } from 'node:child_process';
+      import { armRoot, follow } from ${q(END_TREE)};
+      armRoot({ leaves: false });
+      process.on('SIGTERM', () => {}); // keep program alive so endAll runs with leaving=false
+      const c = spawn('/bin/sleep', ['20'], { stdio: 'ignore' });
+      follow(c);
+      setTimeout(() => process.kill(process.pid, 'SIGTERM'), 150);
+      setTimeout(() => {
+        console.log(JSON.stringify({ sigintListeners: process.listenerCount('SIGINT') }));
+        process.exit(0);
+      }, 900);
+    `);
+    const run = spawn(process.execPath, [file], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '';
+    run.stdout.on('data', (d) => { out += d; });
+    const code = await new Promise((r) => run.once('exit', (c, s) => r(s ?? c)));
+    expect(code).toBe(0);
+    expect(JSON.parse(out.trim()).sigintListeners).toBe(0);
+  }, 30_000);
+
+  test('armRoot with no child running leaves a Bun CPU loop on default SIGINT', async () => {
+    const file = path.join(dir, `arm-cpu-loop-${++n}.mjs`);
+    fs.writeFileSync(file, `
+      import { armRoot } from ${q(END_TREE)};
+      armRoot({ leaves: false });
+      while (true) {}
+    `);
+    const run = spawn(process.execPath, [file], { stdio: ['ignore', 'ignore', 'ignore'] });
+    await Bun.sleep(200);
+    run.kill('SIGINT');
+    const code = await new Promise((r) => run.once('exit', (c, s) => r(s ?? c)));
+    expect(code).toBe('SIGINT');
+  }, 15_000);
+
+  test('mixed-version end-tree 0.2.0 shared state shape + 0.3.0 tell each child once', async () => {
+    const [one, two] = [program(500), program(500)];
+    const copy = path.join(dir, `copy-030-${++n}`);
+    fs.cpSync(path.dirname(END_TREE), copy, { recursive: true });
+    // Seed the 0.2.0 shape BEFORE loading either copy so both bind to the same shared object.
+    const file = path.join(dir, `mix-020-030-${++n}.mjs`);
+    fs.writeFileSync(file, `
+      import { spawn } from 'node:child_process';
+      globalThis[Symbol.for('@fnet/ending')] = { ending: new Set(), listeners: new Set(), id: null };
+      const first = await import(${q(END_TREE)});
+      const second = await import(${q(path.join(copy, 'index.js'))});
+      const sh = (cmd, env) => spawn('/bin/sh', ['-c', cmd], { stdio: 'ignore', env });
+      first.follow(sh(${q(inAShell(one.command))}, first.childEnv()), {});
+      second.follow(sh(${q(inAShell(two.command))}, second.childEnv()), {});
+      setTimeout(() => {}, 20000);
+    `);
+    const child = spawn(process.execPath, [file], { stdio: 'ignore' });
+    await Bun.sleep(400);
+    child.kill('SIGTERM');
+    const by = await new Promise((r) => child.once('exit', (c, s) => r(s ?? c)));
+    await Bun.sleep(200);
+    expect({ by, left: [one, two].filter((p) => alive(p.pid())).length, one: one.heard(), two: two.heard() }).toEqual({
+      by: 'SIGTERM',
+      left: 0,
+      one: ['TERM', 'tidy'],
+      two: ['TERM', 'tidy'],
+    });
+  }, 30_000);
+
+  test('SIGINT to our pid without a terminal sends SIGTERM to children cleanly and exits SIGINT', async () => {
+    const one = program(200);
+    const { by, ms, left } = await ends(
+      `follow(sh(${q(inAShell(one.command))}), {});`,
+      [one],
+      (child) => child.kill('SIGINT')
+    );
+    expect({ by, left, heard: one.heard() }).toEqual({ by: 'SIGINT', left: 0, heard: ['TERM', 'tidy'] });
+    expect(ms).toBeLessThan(2000);
+  }, 15_000);
+
+  test('SIGINT to our group without a terminal (timeout -s INT): child treating a second signal as immediate exit is ended with nothing left', async () => {
+    const one = program(200);
+    const { by, left } = await ends(
+      `follow(sh(${q(inAShell(one.command))}), {});`,
+      [one],
+      (child) => process.kill(-child.pid, 'SIGINT')
+    );
+    expect({ by, left }).toEqual({ by: 'SIGINT', left: 0 });
+  }, 15_000);
+
+  test('SIGINT to our group without a terminal (timeout -s INT) lets a leaf catching only SIGINT that tolerates a second SIGINT end clean', async () => {
+    const script = path.join(dir, `catch-int-twice-${++n}.mjs`);
+    const outFile = path.join(dir, `catch-int-twice-${n}.out`);
+    const readyFile = path.join(dir, `catch-int-twice-${n}.ready`);
+    fs.writeFileSync(script, `
+import fs from 'node:fs';
+let handling = false;
+process.on('SIGINT', () => {
+  if (handling) return;
+  handling = true;
+  setTimeout(() => {
+    fs.writeFileSync(${JSON.stringify(outFile)}, 'tidy\\n');
+    process.exit(0);
+  }, 250);
+});
+fs.writeFileSync(${JSON.stringify(readyFile)}, String(process.pid));
+setInterval(() => {}, 1000);
+`);
+    const leaf = {
+      pid: () => Number(fs.readFileSync(readyFile, 'utf8').trim()),
+      async up() {
+        for (let i = 0; i < 200 && !(fs.existsSync(readyFile) && fs.readFileSync(readyFile, 'utf8').trim()); i++) await Bun.sleep(25);
+        expect(this.pid()).toBeGreaterThan(1);
+        started.add(this.pid());
+      },
+    };
+    const { by, ms, left } = await ends(
+      `follow(spawn(${q(process.execPath)}, [${q(script)}], { stdio: 'ignore' }), {});`,
+      [leaf],
+      (child) => process.kill(-child.pid, 'SIGINT')
+    );
+    expect({ by, left }).toEqual({ by: 'SIGINT', left: 0 });
+    expect(ms).toBeLessThan(2000);
+    expect(fs.existsSync(outFile)).toBe(true);
+    expect(fs.readFileSync(outFile, 'utf8')).toBe('tidy\n');
+  }, 15_000);
+
+  test('SIGINT to our pid without a terminal sends SIGINT to a leaf child catching only SIGINT', async () => {
+    const pyScript = path.join(dir, `catch-int-only-${++n}.py`);
+    const outFile = path.join(dir, `catch-int-only-${n}.out`);
+    const readyFile = path.join(dir, `catch-int-only-${n}.ready`);
+    fs.writeFileSync(pyScript, `
+import os, time
+try:
+    open(${JSON.stringify(readyFile)}, "w").write(str(os.getpid()))
+    time.sleep(20)
+finally:
+    open(${JSON.stringify(outFile)}, "w").write("finally\\n")
+`);
+    const leaf = {
+      pid: () => Number(fs.readFileSync(readyFile, 'utf8').trim()),
+      async up() {
+        for (let i = 0; i < 200 && !(fs.existsSync(readyFile) && fs.readFileSync(readyFile, 'utf8').trim()); i++) await Bun.sleep(25);
+        expect(this.pid()).toBeGreaterThan(1);
+        started.add(this.pid());
+      },
+    };
+    const { by, ms, left } = await ends(
+      `follow(spawn('python3', [${q(pyScript)}], { stdio: 'ignore' }), {});`,
+      [leaf],
+      (child) => child.kill('SIGINT')
+    );
+    expect({ by, left }).toEqual({ by: 'SIGINT', left: 0 });
+    expect(ms).toBeLessThan(2000);
+    expect(fs.existsSync(outFile)).toBe(true);
+    expect(fs.readFileSync(outFile, 'utf8')).toBe('finally\n');
+  }, 15_000);
+});
+
+describe('Windows descendant filter (#527)', () => {
+  test('selectDescendants rejects PID-reused strangers and unreadable creation times across all BFS levels', async () => {
+    const { selectDescendants } = await import(END_TREE);
+    const entries = [
+      // Root 100 created at t=1000, snapshot taken at t=2000
+      { pid: 200, ppid: 100, createdAt: 1001n }, // real child
+      { pid: 201, ppid: 100, createdAt: 999n },  // PID-reused stranger (older than root!)
+      { pid: 202, ppid: 100, createdAt: null },  // unreadable creation time -> skip
+      { pid: 203, ppid: 100, createdAt: 2001n }, // younger stranger created after snapshot -> skip
+      { pid: 300, ppid: 200, createdAt: 1005n }, // real grandchild
+      { pid: 301, ppid: 200, createdAt: 1000n }, // older than parent 200 (1001n) -> skip
+      { pid: 302, ppid: 201, createdAt: 5000n }, // below rejected stranger 201 -> MUST NOT be taken
+      { pid: 303, ppid: 202, createdAt: 5000n }, // below unreadable 202 -> MUST NOT be taken
+      { pid: 304, ppid: 203, createdAt: 2002n }, // below post-snapshot stranger 203 -> MUST NOT be taken
+      { pid: 400, ppid: 300, createdAt: 1005n }, // equal to parent (>=) allowed
+      { pid: 401, ppid: 300, createdAt: 2000n }, // equal to snapshot (<=) allowed
+    ];
+    expect(selectDescendants(100, 1000n, entries, 2000n)).toEqual([200, 300, 400, 401]);
+    expect(selectDescendants(100, null, entries, 2000n)).toEqual([]);
+  });
+});

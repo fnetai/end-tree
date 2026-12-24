@@ -13,5 +13,7 @@ export default async function endTree(child, { grace = GRACE } = {}) {
   await endChildren([child].flat().filter((one) => one.pid), { grace, silent: false });
 }
 
+export { SPEC } from './constants.js';
 export { GRACE } from './end-trees.js';
-export { Run, atEnd, childEnv, endChildren, follow, guard, guardNoMore, marks, newMark } from './program.js';
+export { backend, hasWindowsConsole, selectDescendants, windowsJobStats } from './machine.js';
+export { Run, armRoot, atEnd, childEnv, endChildren, follow, guard, guardNoMore, leave, marks, newMark } from './program.js';

@@ -69,7 +69,16 @@ process that you did not start with `spawn`.
 | after `grace` (5000 ms) | SIGKILL to all that is left |
 
 A command that a program starts while it is ending is followed and not told: it is most likely
-cleaning up. On Windows the tree ends at once, by `taskkill /T /F`: programs cannot be asked there.
+cleaning up. On Windows (under Bun via `bun:ffi` `kernel32.dll`), each followed child gets its own
+Job Object (`KILL_ON_JOB_CLOSE | BREAKAWAY_OK`) — never the root process itself, so `detached: true`
+children of the outermost program live on (under `frun` / `fnet cli`, the flow runs inside its
+parent's job so a detached child ends with the outer program). Descendant capture uses
+`GetProcessTimes` (`child >= parent` at every level) to prevent PID-reuse grabs, and non-empty or
+unreadable job handles are kept (tagged with their scope marks) until confirmed empty, their mark
+times out, or the root ends. `timeout:` and normal ends call `TerminateJobObject` and poll until
+empty (max `1 s`); Ctrl+C / `SIGBREAK` exit `130` and `SIGHUP` (from `CTRL_CLOSE_EVENT`, capped at
+`4 s`) exits `129`. `taskkill /T /F` is kept only as a fallback when `bun:ffi` is unavailable
+(Node.js) or job assignment fails.
 
 ## End the commands of a program with it
 
@@ -105,6 +114,42 @@ found (`how-does-flownet-know-which-processes-are-its-own.md`).
 | `ours: true` | keep your listeners on it; you ask `run.mayGoOn` when it has ended |
 | `hold: true` | it counts as running until you call the function that `follow` returns |
 | `blind` | called when the machine does not say what runs, so that only the child can be ended |
+| `starts` | a `Set` collecting `started` timestamps of commands in a group so `endChildren` can sweep exited commands' macOS origins |
+
+## Arm the root of a program
+
+```js
+import { armRoot } from '@fnet/end-tree';
+
+armRoot({ leaves: false });
+```
+
+`armRoot` stamps `FNET_RUNS` idempotently, watches `exit` and `beforeExit`, and subscribes to
+`node:diagnostics_channel` (`tracingChannel('child_process.spawn')`) so non-detached
+`node:child_process` spawns (`spawn`, `exec`, `execFile`, `fork`) turn signal listening on right away
+and turn it back off once the child and anything it left behind are gone — keeping Ctrl+C working in
+CPU-bound loops that are not running a child.
+
+- A program that your code starts and leaves behind ends with yours; give it `detached: true` if it is
+  to stay (for example, opening a browser with `xdg-open`).
+- Started with `Bun.spawn`, `Bun.$` or a sync call: ends with the program at every end but a signal
+  that nobody hears. Outside the program, `frun` and the CLI above, a systemd cgroup, a container, or
+  an avioos host takes care of it.
+- `leaves: true` is for `frun` and the Flownet CLIs only. Generated programs pass `leaves: false` so
+  user code keeps its own signal handlers.
+
+## Leave the program with an exit code
+
+```js
+import { leave } from '@fnet/end-tree';
+
+await leave(3); // ends everything this program started, in order, then exits with 3
+```
+
+Use `leave(code)` instead of `process.exit(code)` when other branches of the program may still be
+running (since 0.3.0). The first caller wins; a second one waits and never goes on, also when it comes from
+another copy of `@fnet/end-tree` in the same program. When a signal arrives meanwhile, its exit code
+counts. `exit:` of `@fnet/shell-flow` is built on it.
 
 ## One step of several
 
@@ -113,11 +158,23 @@ import { Run, childEnv, endChildren, follow, newMark } from '@fnet/end-tree';
 
 const run = new Run();
 const step = newMark();
+const starts = new Set();
 await run.mayGoOn(); // never resolves when the program is leaving: nothing starts any more
 const child = spawn('sh', ['-c', command], { env: childEnv({}, step) });
-follow(child, { ours: true, mark: step });
-await endChildren([child], { mark: step, silent: false }); // with what this step left behind, and no other
+follow(child, { ours: true, mark: step, starts });
+await endChildren([child], { mark: step, starts, silent: false }); // with what this step left behind, and no other
 ```
+
+Pass `starts` when a group runs several commands in sequence: on macOS, if an earlier command started
+a system program (such as `/bin/sleep`) and exited before the group timed out, `starts` preserves the
+exited command's origin so the group sweep still finds it in one pass and one `grace`.
+
+`backend()` returns which process reader this machine uses (`'kernel'`, `'proc'`, `'ps'`, `'windows'`,
+or `null` before first use). On Bun for macOS, falling back from `bun:ffi` to `ps` prints a one-time
+warning to stderr; Node.js hosts have no `bun:ffi` and stay quiet.
+
+`SPEC` exports the shared timing, mark, and exit-code constants kept equal to the Rust port in
+`fnetai/cli`.
 
 ## Related
 

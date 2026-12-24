@@ -1,8 +1,9 @@
-import { endOnWindows, endOnWindowsNow, ignores, readTable, signal } from './machine.js';
+import { SPEC } from './constants.js';
+import { catches, endOnWindows, endOnWindowsNow, ignores, readTable, signal } from './machine.js';
 
 /** How long everything has, from the event on, before it is killed. */
-export const GRACE = 5000;
-const LOOK = 100;
+export const GRACE = SPEC.GRACE;
+const LOOK = SPEC.LOOK;
 const TABLE = Symbol('the next table');
 
 /** The trees that are ending, for a program that leaves in the middle of it. */
@@ -29,7 +30,7 @@ export const endings = new Set();
  * - `hurry`: an object whose `now` becomes true when the grace is over at once.
  * - `blind`: called when the machine does not say what runs, so that only the commands can be ended.
  */
-function* steps(tree, { grace = GRACE, heard = false, told, signalled = false, endedBySignal = () => false, speakers = () => [], hurry = {}, blind = () => {} }) {
+function* steps(tree, { grace = GRACE, heard = false, told, signalled = false, signalName = null, endedBySignal = () => false, speakers = () => [], hurry = {}, blind = () => {} }) {
   if (Number.isNaN(Number(grace))) grace = GRACE; // It would never be over
   const { roots } = tree;
   const running = roots.filter((root) => !root.ended);
@@ -37,9 +38,9 @@ function* steps(tree, { grace = GRACE, heard = false, told, signalled = false, e
   const over = () => hurry.now === true || Date.now() - began >= grace;
   // One of ours was ended by the signal, and we have told nobody: it went to the whole group (`timeout`, a
   // service manager), and so everybody has heard it. It is ending them in this moment, so wait for a while.
-  for (let tries = 0; tries < 8 && signalled && !heard && running.length > 0; tries++) {
-    yield 10;
-    if (running.some(({ pid, group }) => !group && endedBySignal(pid))) heard = 'SIGTERM';
+  for (let tries = 0; tries < SPEC.HEARD_TRIES && signalled && !heard && running.length > 0; tries++) {
+    yield SPEC.HEARD_POLL;
+    if (running.some(({ pid, group }) => !group && endedBySignal(pid))) heard = signalName || 'SIGTERM';
   }
   let table = yield TABLE;
   if (!table) {
@@ -47,9 +48,15 @@ function* steps(tree, { grace = GRACE, heard = false, told, signalled = false, e
     yield* endWithoutTable(roots, { over, heard });
     return;
   }
+  const hasChildInTree = (pid) => tree.pids.some((other) => other !== pid && table.get(other)?.parent === pid);
   const tell = (pid) => {
     const who = `${pid} ${table.get(pid).started}`;
-    if (!told.has(who)) signal(pid, 'SIGTERM');
+    if (!told.has(who)) {
+      // On an unheard SIGINT, a leaf catching only SIGINT (e.g. default Python handler) must receive SIGINT
+      // instead of SIGTERM so its cleanup runs; shells with children still get SIGTERM.
+      const useSigint = signalName === 'SIGINT' && !heard && catches(pid, 2) === true && catches(pid, 15) === false && !hasChildInTree(pid);
+      signal(pid, useSigint ? 'SIGINT' : 'SIGTERM');
+    }
     told.add(who);
   };
   // The tree is read before anybody is told, while the parents that lead to it are there.
@@ -76,9 +83,9 @@ function* steps(tree, { grace = GRACE, heard = false, told, signalled = false, e
     if (next) table = yield* look(tree, next); // Not known is not ended
   }
   // Their time is over: killed, and looked for again, for what was started meanwhile.
-  for (let looks = 0; looks < 50 && tree.pids.length > 0; looks++) {
+  for (let looks = 0; looks < SPEC.KILL_TRIES && tree.pids.length > 0; looks++) {
     tree.pids.forEach((pid) => signal(pid, 'SIGKILL'));
-    yield 5;
+    yield SPEC.KILL_POLL;
     const next = yield TABLE;
     if (next) yield* look(tree, next);
   }
@@ -126,7 +133,15 @@ export async function endTree(tree, options) {
   endings.add(tree);
   try {
     if (process.platform === 'win32') {
-      await Promise.all(tree.roots.filter((root) => !root.ended).map((root) => endOnWindows(root.pid)));
+      await endOnWindows(tree.roots, {
+        grace: options?.grace,
+        heard: options?.heard,
+        hurry: options?.hurry,
+        signalName: options?.signalName,
+        speakers: options?.speakers,
+        mark: options?.mark ?? null,
+        whole: options?.whole === true,
+      });
       return;
     }
     const all = steps(tree, options);
@@ -147,7 +162,7 @@ function block(ms) {
 /** The same in the moment in which the program is leaving (`process.exit`): returns when nothing of it is left. */
 export function endTreeNow(tree, options) {
   if (process.platform === 'win32') {
-    for (const { pid, ended } of tree.roots) if (!ended) endOnWindowsNow(pid);
+    endOnWindowsNow(tree.roots, { whole: options?.whole === true, mark: options?.mark ?? null });
     return;
   }
   const all = steps(tree, options);

@@ -14,10 +14,42 @@ const builtin = (name) => process.getBuiltinModule(name);
  * Those that have ended and only wait to be asked for (zombies) are not in it. It is null when the machine
  * does not say.
  */
+let selectedBackend = null;
+let warnedPs = false;
+
+/** Which backend this machine uses to read processes: 'kernel', 'proc', 'ps', 'windows', or null before first use. */
+export const backend = () => selectedBackend;
+
+function warnMacPsFallback(reason) {
+  if (warnedPs || process.platform !== 'darwin' || !globalThis.Bun) return;
+  warnedPs = true;
+  try {
+    console.error(`[end-tree] warning: macOS kernel process reader unavailable${reason ? ` (${reason})` : ''}; falling back to ps (slower, blind to SIP-hidden origins)`);
+  } catch {
+    // stderr may be closed
+  }
+}
+
 export function readTable() {
-  if (process.platform === 'win32') return null;
-  if (process.platform === 'linux') return fromProc() ?? fromPs();
-  return mac() ? fromKernel() : fromPs();
+  if (process.platform === 'win32') {
+    selectedBackend = 'windows';
+    return null;
+  }
+  if (process.platform === 'linux') {
+    const table = fromProc();
+    if (table) {
+      selectedBackend = 'proc';
+      return table;
+    }
+    selectedBackend = 'ps';
+    return fromPs();
+  }
+  if (mac()) {
+    selectedBackend = 'kernel';
+    return fromKernel();
+  }
+  selectedBackend = 'ps';
+  return fromPs();
 }
 
 /** Does it say who started a process, also when that one has ended? */
@@ -52,15 +84,38 @@ export function carriers(pids, mark) {
 /** Does macOS hide the environment of this process? Unsure is no. */
 export const hides = (pid) => knowsOrigins() && mac().start(pid)?.includes('PATH=') === false;
 
-/** Does it ignore this signal, by its number (SIGHUP 1, SIGINT 2)? Null where the machine does not say. */
-export function ignores(pid, number) {
-  if (process.platform === 'darwin') return mac()?.ignores(pid, number) ?? null;
+/** Does this process sit in the foreground process group of its controlling terminal? Null when unreadable. */
+export function isForeground() {
+  if (process.platform === 'win32') return null;
+  if (process.platform === 'linux') {
+    const fg = fgFromProc();
+    if (fg !== null) return fg;
+    return fgFromPs();
+  }
+  if (process.platform === 'darwin' && mac()) return mac().isForeground();
+  return fgFromPs();
+}
+function procSignalMask(pid, key, number) {
   try {
-    const ignored = /^SigIgn:\s*([0-9a-f]+)$/m.exec(builtin('node:fs').readFileSync(`/proc/${pid}/status`, 'utf8'));
-    return ignored ? (Number.parseInt(ignored[1].at(-1), 16) & (1 << (number - 1))) !== 0 : null;
+    const match = new RegExp(`^${key}:\\s*([0-9a-f]+)$`, 'm').exec(builtin('node:fs').readFileSync(`/proc/${pid}/status`, 'utf8'));
+    if (!match) return null;
+    const mask = BigInt(`0x${match[1]}`);
+    return (mask & (1n << BigInt(number - 1))) !== 0n;
   } catch {
     return null;
   }
+}
+
+/** Does it ignore this signal, by its number (SIGHUP 1, SIGINT 2, SIGTERM 15)? Null where the machine does not say. */
+export function ignores(pid, number) {
+  if (process.platform === 'darwin') return mac()?.ignores(pid, number) ?? null;
+  return procSignalMask(pid, 'SigIgn', number);
+}
+
+/** Does it catch this signal, by its number (SIGINT 2, SIGTERM 15)? Null where the machine does not say. */
+export function catches(pid, number) {
+  if (process.platform === 'darwin') return mac()?.catches(pid, number) ?? null;
+  return procSignalMask(pid, 'SigCgt', number);
 }
 
 /** Sends a signal, and says whether the process is there. */
@@ -73,20 +128,34 @@ export function signal(pid, name) {
   }
 }
 
-/** Windows ends a tree itself, and at once: its programs cannot be asked. */
-export function endOnWindows(pid) {
-  return new Promise((resolve) => {
-    const killer = builtin('node:child_process').spawn('taskkill', TASKKILL(pid), { stdio: 'ignore', windowsHide: true });
-    killer.once('close', resolve);
-    killer.once('error', resolve);
-  });
+export { currentWindowsFiletime, endOnWindows, endOnWindowsNow, followOnWindows, hasLiveWindowsJobs, hasWindowsConsole, releaseOnWindows, selectDescendants, windowsJobStats } from './windows.js';
+
+function fgFromProc() {
+  try {
+    const stat = builtin('node:fs').readFileSync('/proc/self/stat', 'utf8');
+    const rest = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+    if (rest.length < 6) return null;
+    const pgrp = Number(rest[2]);
+    const tpgid = Number(rest[5]);
+    if (!Number.isFinite(pgrp) || !Number.isFinite(tpgid)) return null;
+    return tpgid > 0 && tpgid === pgrp;
+  } catch {
+    return null;
+  }
 }
 
-export function endOnWindowsNow(pid) {
-  builtin('node:child_process').spawnSync('taskkill', TASKKILL(pid), { stdio: 'ignore', windowsHide: true });
+function fgFromPs() {
+  try {
+    const line = ps(['-o', 'pid=,pgid=,tpgid=', '-p', String(process.pid)]).trim();
+    const match = /^\s*(\d+)\s+(\d+)\s+(-?\d+)\s*$/.exec(line);
+    if (!match) return null;
+    const pgid = Number(match[2]);
+    const tpgid = Number(match[3]);
+    return tpgid > 0 && tpgid === pgid;
+  } catch {
+    return null;
+  }
 }
-
-const TASKKILL = (pid) => ['/PID', String(pid), '/T', '/F'];
 
 // ---- Linux: read directly. Small images have no `ps`.
 
@@ -126,8 +195,11 @@ function mac() {
   if (kernel !== undefined) return kernel;
   try {
     kernel = openKernel(builtin('bun:ffi').dlopen);
-  } catch {
+    selectedBackend = 'kernel';
+  } catch (error) {
     kernel = null; // Not Bun, or it is not allowed here
+    selectedBackend = 'ps';
+    warnMacPsFallback(error instanceof Error ? error.message : String(error));
   }
   return kernel;
 }
@@ -139,6 +211,7 @@ function openKernel(dlopen) {
     sysctl: { args: ['ptr', 'u32', 'ptr', 'ptr', 'ptr', 'usize'], returns: 'i32' },
   });
   const short = new Uint32Array(16); // struct proc_bsdshortinfo: pid, ppid, pgid, status, ...
+  const bsd = new DataView(new ArrayBuffer(136)); // struct proc_bsdinfo: pbi_pgid@100, e_tpgid@112 (PROC_PIDTBSDINFO = 3)
   const unique = new BigUint64Array(7); // struct proc_uniqidentifierinfo: uuid, p_uniqueid, p_puniqueid, ...
   const about = new DataView(new ArrayBuffer(648)); // struct kinfo_proc
   const ask = (mib, into) => {
@@ -171,6 +244,16 @@ function openKernel(dlopen) {
     ignores(pid, number) {
       if (ask([1, 14, 1, pid], about) !== 648) return null; // CTL_KERN, KERN_PROC, KERN_PROC_PID
       return (about.getUint32(232, true) & (1 << (number - 1))) !== 0; // kp_proc.p_sigignore
+    },
+    catches(pid, number) {
+      if (ask([1, 14, 1, pid], about) !== 648) return null; // CTL_KERN, KERN_PROC, KERN_PROC_PID
+      return (about.getUint32(236, true) & (1 << (number - 1))) !== 0; // kp_proc.p_sigcatch
+    },
+    isForeground() {
+      if (symbols.proc_pidinfo(process.pid, 3, 0, bsd.buffer, 136) !== 136) return null; // PROC_PIDTBSDINFO
+      const pgid = bsd.getUint32(100, true);
+      const tpgid = bsd.getUint32(112, true);
+      return tpgid > 0 && tpgid === pgid;
     },
   };
   if (!all.row(process.pid)) throw new Error('not the structures we know');
