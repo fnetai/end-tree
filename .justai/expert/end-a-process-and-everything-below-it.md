@@ -138,6 +138,19 @@ CPU-bound loops that are not running a child.
 - `leaves: true` is for `frun` and the Flownet CLIs only. Generated programs pass `leaves: false` so
   user code keeps its own signal handlers.
 
+## Leave the program with an exit code
+
+```js
+import { leave } from '@fnet/end-tree';
+
+await leave(3); // ends everything this program started, in order, then exits with 3
+```
+
+Use `leave(code)` instead of `process.exit(code)` when other branches of the program may still be
+running (since 0.3.0). The first caller wins; a second one waits and never goes on, also when it comes from
+another copy of `@fnet/end-tree` in the same program. When a signal arrives meanwhile, its exit code
+counts. `exit:` of `@fnet/shell-flow` is built on it.
+
 ## One step of several
 
 ```js

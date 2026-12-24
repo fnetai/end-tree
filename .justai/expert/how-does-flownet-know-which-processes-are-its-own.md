@@ -79,7 +79,8 @@ taken as well; inside a script it can be left.
 Linux is read from `/proc`, and macOS is asked by its kernel (libproc, through `bun:ffi`): all processes in
 about a millisecond, and with a number for each that is never used again. `ps` is used only where neither
 is there (and Bun on macOS warns once to stderr if it ever falls back to `ps`). `backend()` reports which
-reader is active (`'kernel'`, `'proc'`, `'ps'`, `'windows'`). On Windows `taskkill /T /F` ends the tree.
+reader is active (`'kernel'`, `'proc'`, `'ps'`, `'windows'`). On Windows a Job Object holds each followed child
+with everything below it (since 0.3.0); `taskkill /T /F` is only the fallback.
 
 ## Programs inside programs
 
