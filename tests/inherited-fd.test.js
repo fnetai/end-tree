@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { SPEC, childEnv, childStdio, endChildren, follow, newMark, releaseMark } from '../src/index.js';
+import { SPEC, childEnv, endChildren, follow, newMark, startIn } from '../src/index.js';
 import { readTable } from '../src/machine.js';
 
 const IS_MAC = process.platform === 'darwin';
@@ -16,6 +16,7 @@ afterAll(() => {
 });
 
 const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const openFdCount = () => fs.readdirSync('/dev/fd').length;
 
 const isAlive = (pid) => {
   if (!pid || pid <= 1) return false;
@@ -98,19 +99,6 @@ function makeRawMacPipe() {
       symbols.close(fds[0]);
       symbols.close(fds[1]);
     },
-    countMyPipes: () => {
-      const needed = symbols.proc_pidinfo(process.pid, 1, 0, null, 0);
-      if (needed <= 0) return 0;
-      const cap = needed + 64 * 8;
-      const buf = new ArrayBuffer(cap);
-      const got = symbols.proc_pidinfo(process.pid, 1, 0, ptr(new Uint8Array(buf)), cap);
-      const view = new DataView(buf);
-      let count = 0;
-      for (let i = 0; i < Math.floor(got / 8); i++) {
-        if (view.getUint32(i * 8 + 4, true) === 6) count++;
-      }
-      return count;
-    },
     pipeHandlesOf: (pid) => {
       const needed = symbols.proc_pidinfo(pid, 1, 0, null, 0);
       if (needed <= 0) return [];
@@ -140,7 +128,6 @@ describe.skipIf(!IS_MAC)('macOS inherited pipe mark (fnetai/end-tree#7)', () => 
     let oursPid = null;
     let neighbourPid = null;
     try {
-      // Neighbour in the SAME process group with its own unrelated pipe on fd 3.
       const nsh = spawn('/bin/sh', ['-c', '/bin/sleep 30 >/dev/null 2>&1 & echo $!'], {
         stdio: ['ignore', 'pipe', 'pipe', neighbourPipe.rfd],
       });
@@ -148,10 +135,9 @@ describe.skipIf(!IS_MAC)('macOS inherited pipe mark (fnetai/end-tree#7)', () => 
       await waitExit(nsh);
       await waitOrphan(neighbourPid);
 
-      // Our unit spawns a hidden-env /bin/sleep 30 whose shell exits immediately.
-      const env = childEnv({}, step);
-      const stdio = childStdio(['ignore', 'pipe', 'pipe'], step);
-      const osh = spawn('/bin/sh', ['-c', '/bin/sleep 30 >/dev/null 2>&1 & echo $!'], { env, stdio });
+      const osh = startIn(step, { stdio: ['ignore', 'pipe', 'pipe'] }, (o) =>
+        spawn('/bin/sh', ['-c', '/bin/sleep 30 >/dev/null 2>&1 & echo $!'], o)
+      );
       oursPid = Number(await waitLine(osh.stdout));
       await waitExit(osh);
       await waitOrphan(oursPid);
@@ -170,17 +156,19 @@ describe.skipIf(!IS_MAC)('macOS inherited pipe mark (fnetai/end-tree#7)', () => 
     }
   });
 
-  test('creates one pipe for the innermost unit and outer step matches the union', async () => {
+  test('one pipe per command covers the full step chain so outer step matches inner orphan', async () => {
     const outer = newMark();
     const inner = newMark();
     let sleepPid = null;
+    let seenFds = null;
     try {
-      const env = childEnv({}, [outer, inner]);
-      const stdio = childStdio(['ignore', 'pipe', 'pipe'], [outer, inner]);
-      const fdsList = (env[SPEC.FNET_RUN_FDS_ENV] || '').split(SPEC.FNET_RUN_FDS_SEP).filter(Boolean);
+      const sh = startIn([outer, inner], { stdio: ['ignore', 'pipe', 'pipe'] }, (o) => {
+        seenFds = o.env[SPEC.FNET_RUN_FDS_ENV];
+        return spawn('/bin/sh', ['-c', '/bin/sleep 30 >/dev/null 2>&1 & echo $!'], o);
+      });
+      const fdsList = (seenFds || '').split(SPEC.FNET_RUN_FDS_SEP).filter(Boolean);
       expect(fdsList.length).toBe(1);
 
-      const sh = spawn('/bin/sh', ['-c', '/bin/sleep 30 >/dev/null 2>&1 & echo $!'], { env, stdio });
       sleepPid = Number(await waitLine(sh.stdout));
       await waitExit(sh);
       await waitOrphan(sleepPid);
@@ -198,15 +186,17 @@ describe.skipIf(!IS_MAC)('macOS inherited pipe mark (fnetai/end-tree#7)', () => 
     const script = path.join(tmpDir, 'nested-inner.mjs');
     fs.writeFileSync(script, `
       import { spawn } from 'node:child_process';
-      import { SPEC, childEnv, childStdio, newMark } from ${JSON.stringify(END_TREE_ENTRY)};
+      import { SPEC, newMark, startIn } from ${JSON.stringify(END_TREE_ENTRY)};
       const inner = newMark();
-      const env = childEnv({}, inner);
-      const stdio = childStdio(['ignore', 'pipe', 'pipe'], inner);
-      const sh = spawn('/bin/sh', ['-c', '/bin/sleep 30 >/dev/null 2>&1 & echo $!'], { env, stdio });
+      let seenFds = '';
+      const sh = startIn(inner, { stdio: ['ignore', 'pipe', 'pipe'] }, (o) => {
+        seenFds = o.env[SPEC.FNET_RUN_FDS_ENV];
+        return spawn('/bin/sh', ['-c', '/bin/sleep 30 >/dev/null 2>&1 & echo $!'], o);
+      });
       let out = '';
       sh.stdout.on('data', (c) => { out += c; });
       sh.on('exit', () => {
-        console.log(JSON.stringify({ sleepPid: Number(out.trim()), fds: env[SPEC.FNET_RUN_FDS_ENV] }));
+        console.log(JSON.stringify({ sleepPid: Number(out.trim()), fds: seenFds }));
       });
       setTimeout(() => {}, 30000);
     `);
@@ -214,14 +204,13 @@ describe.skipIf(!IS_MAC)('macOS inherited pipe mark (fnetai/end-tree#7)', () => 
     let innerProc = null;
     let sleepPid = null;
     try {
-      const env = childEnv({}, outer);
-      const stdio = childStdio(['ignore', 'pipe', 'pipe'], outer);
-      innerProc = spawn(process.execPath, [script], { env, stdio });
+      innerProc = startIn(outer, { stdio: ['ignore', 'pipe', 'pipe'] }, (o) =>
+        spawn(process.execPath, [script], o)
+      );
       follow(innerProc, { mark: outer });
       const info = JSON.parse(await waitLine(innerProc.stdout));
       sleepPid = info.sleepPid;
 
-      // Both outer (fd 3) and inner (fd 4) must be advertised and inherited.
       const pairs = info.fds.split(',').filter(Boolean);
       expect(pairs.length).toBe(2);
       expect(pairs[0].startsWith('3=')).toBe(true);
@@ -230,13 +219,11 @@ describe.skipIf(!IS_MAC)('macOS inherited pipe mark (fnetai/end-tree#7)', () => 
       await waitOrphan(sleepPid);
       expect(isAlive(sleepPid)).toBe(true);
 
-      // SIGKILL the inner flow.
       innerProc.kill('SIGKILL');
       await waitExit(innerProc);
       await sleepMs(80);
       expect(isAlive(sleepPid)).toBe(true);
 
-      // Outer still owns and kills the orphan via fd 3.
       await endChildren([], { mark: outer, grace: 500 });
       expect(isAlive(sleepPid)).toBe(false);
     } finally {
@@ -250,11 +237,12 @@ describe.skipIf(!IS_MAC)('macOS inherited pipe mark (fnetai/end-tree#7)', () => 
     fs.writeFileSync(dummyFile, 'hello');
     const script = path.join(tmpDir, 'stale-fds.mjs');
     fs.writeFileSync(script, `
-      import { SPEC, childEnv, childStdio, newMark } from ${JSON.stringify(END_TREE_ENTRY)};
+      import { SPEC, newMark, startIn } from ${JSON.stringify(END_TREE_ENTRY)};
       const m = newMark();
-      const env = childEnv({}, m);
-      const stdio = childStdio(['ignore', 'pipe', 'pipe'], m);
-      console.log(JSON.stringify({ fds: env[SPEC.FNET_RUN_FDS_ENV], stdio }));
+      startIn(m, { stdio: ['ignore', 'pipe', 'pipe'] }, (o) => {
+        console.log(JSON.stringify({ fds: o.env[SPEC.FNET_RUN_FDS_ENV], stdio: o.stdio }));
+        return { pid: undefined };
+      });
     `);
 
     const fileFd = fs.openSync(dummyFile, 'r');
@@ -280,89 +268,128 @@ describe.skipIf(!IS_MAC)('macOS inherited pipe mark (fnetai/end-tree#7)', () => 
     }
   });
 
-  test('releases unit pipes in endChildren without leaking descriptors across 100 iterations', async () => {
-    const probe = makeRawMacPipe();
+  test('200 commands using childEnv only open zero extra descriptors', async () => {
+    const warm = newMark();
+    const w = spawn('/usr/bin/true', { stdio: 'ignore', env: childEnv({}, warm) });
+    follow(w, { mark: warm });
+    await new Promise((r) => w.on('close', r));
+
+    const before = openFdCount();
+    for (let i = 0; i < 200; i++) {
+      const k = newMark();
+      const c = spawn('/usr/bin/true', { stdio: 'ignore', env: childEnv({}, k) });
+      follow(c, { mark: k });
+      await new Promise((r) => c.on('close', r));
+    }
+    const after = openFdCount();
+    expect(after).toBe(before);
+  });
+
+  test('200 commands using startIn return open descriptors to start count', async () => {
+    const warm = newMark();
+    const w = startIn(warm, { stdio: 'ignore' }, (o) => spawn('/usr/bin/true', o));
+    follow(w, { mark: warm });
+    await new Promise((r) => w.on('close', r));
+
+    const before = openFdCount();
+    for (let i = 0; i < 200; i++) {
+      const k = newMark();
+      const c = startIn(k, { stdio: 'ignore' }, (o) => spawn('/usr/bin/true', o));
+      follow(c, { mark: k });
+      await new Promise((r) => c.on('close', r));
+    }
+    await sleepMs(20);
+    const after = openFdCount();
+    expect(after).toBe(before);
+  });
+
+  test('failed spawn (ENOENT and thrown error) closes both pipe ends immediately', async () => {
+    const before = openFdCount();
+    for (let i = 0; i < 20; i++) {
+      const k = newMark();
+      const c = startIn(k, { stdio: 'ignore' }, (o) => spawn('/definitely-not-a-real-binary-xyz', o));
+      await new Promise((resolve) => {
+        c.once('error', () => resolve());
+        c.once('exit', () => resolve());
+      });
+    }
+    for (let i = 0; i < 20; i++) {
+      const k = newMark();
+      expect(() => startIn(k, { stdio: 'ignore' }, () => { throw new Error('boom'); })).toThrow('boom');
+    }
+    for (let i = 0; i < 20; i++) {
+      const k = newMark();
+      const fake = startIn(k, { stdio: 'ignore' }, () => ({ pid: undefined }));
+      expect(fake.pid).toBeUndefined();
+    }
+    expect(openFdCount()).toBe(before);
+  });
+
+  test('reusing a mark keeps earlier command orphan tracked until both end', async () => {
+    const step = newMark();
+    const before = openFdCount();
+    let pid1 = null;
+    let pid2 = null;
     try {
-      // Warm up one cycle so lazy globals settle.
-      {
-        const m = newMark();
-        const c = spawn('/usr/bin/true', [], { env: childEnv({}, m), stdio: childStdio('ignore', m) });
-        follow(c, { mark: m });
-        await waitExit(c);
-        await endChildren([c], { mark: m, grace: 500 });
-      }
-      const before = probe.countMyPipes();
-      for (let i = 0; i < 100; i++) {
-        const m = newMark();
-        const c = spawn('/usr/bin/true', [], { env: childEnv({}, m), stdio: childStdio('ignore', m) });
-        follow(c, { mark: m });
-        await waitExit(c);
-        await endChildren([c], { mark: m, grace: 500 });
-      }
-      const after = probe.countMyPipes();
-      expect(after - before).toBeLessThanOrEqual(2);
+      const sh1 = startIn(step, { stdio: ['ignore', 'pipe', 'pipe'] }, (o) =>
+        spawn('/bin/sh', ['-c', '/bin/sleep 30 >/dev/null 2>&1 & echo $!'], o)
+      );
+      follow(sh1, { mark: step });
+      pid1 = Number(await waitLine(sh1.stdout));
+      await waitExit(sh1);
+      await waitOrphan(pid1);
+
+      // Second command reuses the exact same mark while pid1 is still alive.
+      const sh2 = startIn(step, { stdio: ['ignore', 'pipe', 'pipe'] }, (o) =>
+        spawn('/bin/sh', ['-c', '/bin/sleep 30 >/dev/null 2>&1 & echo $!'], o)
+      );
+      follow(sh2, { mark: step });
+      pid2 = Number(await waitLine(sh2.stdout));
+      await waitExit(sh2);
+      await waitOrphan(pid2);
+
+      expect(isAlive(pid1)).toBe(true);
+      expect(isAlive(pid2)).toBe(true);
+      expect(openFdCount()).toBeGreaterThanOrEqual(before + 2);
+
+      await endChildren([], { mark: step, grace: 500 });
+      expect(isAlive(pid1)).toBe(false);
+      expect(isAlive(pid2)).toBe(false);
+      expect(openFdCount()).toBe(before);
     } finally {
-      probe.close();
+      killSafe(pid1);
+      killSafe(pid2);
     }
   });
 
-  test('releaseMark closes both ends immediately when no reader remains across 100 marks', async () => {
-    const probe = makeRawMacPipe();
+  test('50 concurrent commands via startIn all end with their mark and leak no descriptors', async () => {
+    const step = newMark();
+    const before = openFdCount();
+    const sleepPids = [];
     try {
-      // Warm up one cycle so lazy globals settle.
-      {
-        const m = newMark();
-        const c = spawn('/usr/bin/true', [], { env: childEnv({}, m), stdio: childStdio('ignore', m) });
-        await waitExit(c);
-        releaseMark(m);
+      const procs = [];
+      for (let i = 0; i < 50; i++) {
+        const sh = startIn(step, { stdio: ['ignore', 'pipe', 'pipe'] }, (o) =>
+          spawn('/bin/sh', ['-c', '/bin/sleep 30 >/dev/null 2>&1 & echo $!'], o)
+        );
+        follow(sh, { mark: step });
+        procs.push(sh);
       }
-      const before = probe.countMyPipes();
-      for (let i = 0; i < 100; i++) {
-        const m = newMark();
-        const c = spawn('/usr/bin/true', [], { env: childEnv({}, m), stdio: childStdio('ignore', m) });
-        await waitExit(c);
-        releaseMark(m);
-      }
-      const after = probe.countMyPipes();
-      expect(after - before).toBeLessThanOrEqual(2);
+      const pids = await Promise.all(procs.map((p) => waitLine(p.stdout).then(Number)));
+      sleepPids.push(...pids);
+      await Promise.all(procs.map(waitExit));
+      await sleepMs(100);
+      expect(sleepPids.every(isAlive)).toBe(true);
+
+      await endChildren([], { mark: step, grace: 500 });
+      expect(sleepPids.some(isAlive)).toBe(false);
+      expect(openFdCount()).toBe(before);
     } finally {
-      probe.close();
-    }
-  });
-
-  test('releaseMark keeps write end pinned while an orphan holds read end, then prunes after outer endChildren', async () => {
-    const probe = makeRawMacPipe();
-    const outer = newMark();
-    const inner = newMark();
-    let sleepPid = null;
-    try {
-      const basePipes = probe.countMyPipes();
-      const env = childEnv({}, [outer, inner]);
-      const stdio = childStdio(['ignore', 'pipe', 'pipe'], [outer, inner]);
-      const sh = spawn('/bin/sh', ['-c', '/bin/sleep 30 >/dev/null 2>&1 & echo $!'], { env, stdio });
-      sleepPid = Number(await waitLine(sh.stdout));
-      await waitExit(sh);
-      await waitOrphan(sleepPid);
-
-      // Releasing inner closes our read end (rfd), leaving write end (wfd) pinned because orphan still reads.
-      releaseMark(inner);
-      const whileOrphanAlive = probe.countMyPipes();
-      expect(whileOrphanAlive).toBeGreaterThanOrEqual(basePipes + 1);
-      expect(isAlive(sleepPid)).toBe(true);
-
-      // Outer matches the union handle, kills orphan, and prunes the pinned write end.
-      await endChildren([], { mark: outer, grace: 500 });
-      expect(isAlive(sleepPid)).toBe(false);
-      releaseMark(outer);
-      expect(probe.countMyPipes()).toBe(basePipes);
-    } finally {
-      killSafe(sleepPid);
-      probe.close();
+      for (const pid of sleepPids) killSafe(pid);
     }
   });
 
   test('interoperates cleanly between old (0.3.0-style) and new end-tree both ways', async () => {
-    // 1. Outer new, inner ignores FNET_RUN_FDS and uses plain stdio: 'ignore'.
     const outer = newMark();
     const innerIgnoresScript = path.join(tmpDir, 'old-inner.mjs');
     fs.writeFileSync(innerIgnoresScript, `
@@ -371,26 +398,23 @@ describe.skipIf(!IS_MAC)('macOS inherited pipe mark (fnetai/end-tree#7)', () => 
       sh.on('exit', (code) => process.exit(code ?? 0));
     `);
     {
-      const proc = spawn(process.execPath, [innerIgnoresScript], {
-        env: childEnv({}, outer),
-        stdio: childStdio(['ignore', 'pipe', 'pipe'], outer),
-      });
+      const proc = startIn(outer, { stdio: ['ignore', 'pipe', 'pipe'] }, (o) =>
+        spawn(process.execPath, [innerIgnoresScript], o)
+      );
       follow(proc, { mark: outer });
       await waitExit(proc);
       expect(proc.exitCode).toBe(0);
       await endChildren([proc], { mark: outer, grace: 500 });
     }
 
-    // 2. Outer 0.3.0-style (FNET_RUNS only, no FNET_RUN_FDS), inner new kills its own orphan.
     const newInnerScript = path.join(tmpDir, 'new-inner.mjs');
     fs.writeFileSync(newInnerScript, `
       import { spawn } from 'node:child_process';
-      import { childEnv, childStdio, endChildren, newMark } from ${JSON.stringify(END_TREE_ENTRY)};
+      import { endChildren, newMark, startIn } from ${JSON.stringify(END_TREE_ENTRY)};
       const m = newMark();
-      const sh = spawn('/bin/sh', ['-c', '/bin/sleep 30 >/dev/null 2>&1 & echo $!'], {
-        env: childEnv({}, m),
-        stdio: childStdio(['ignore', 'pipe', 'pipe'], m),
-      });
+      const sh = startIn(m, { stdio: ['ignore', 'pipe', 'pipe'] }, (o) =>
+        spawn('/bin/sh', ['-c', '/bin/sleep 30 >/dev/null 2>&1 & echo $!'], o)
+      );
       let out = '';
       sh.stdout.on('data', (c) => { out += c; });
       sh.on('exit', async () => {
@@ -416,28 +440,31 @@ describe.skipIf(!IS_MAC)('macOS inherited pipe mark (fnetai/end-tree#7)', () => 
     }
   });
 
-  test('childStdio returns dense arrays for inherit and sparse inherited fd gaps', async () => {
+  test('startIn produces dense stdio arrays for inherit and sparse inherited fd gaps', async () => {
     const m = newMark();
-    const inheritedStdio = childStdio('inherit', m);
-    expect(Array.isArray(inheritedStdio)).toBe(true);
-    expect(inheritedStdio.slice(0, 3)).toEqual(['inherit', 'inherit', 'inherit']);
-    expect(inheritedStdio.length).toBe(4);
-    expect(inheritedStdio[3]).toBeGreaterThanOrEqual(10);
-    for (let i = 0; i < inheritedStdio.length; i++) {
-      expect(i in inheritedStdio).toBe(true);
-      expect(inheritedStdio[i]).not.toBeUndefined();
+    let seenInherit = null;
+    startIn(m, { stdio: 'inherit' }, (o) => {
+      seenInherit = o.stdio;
+      return { pid: undefined };
+    });
+    expect(Array.isArray(seenInherit)).toBe(true);
+    expect(seenInherit.slice(0, 3)).toEqual(['inherit', 'inherit', 'inherit']);
+    expect(seenInherit.length).toBe(4);
+    expect(seenInherit[3]).toBeGreaterThanOrEqual(10);
+    for (let i = 0; i < seenInherit.length; i++) {
+      expect(i in seenInherit).toBe(true);
+      expect(seenInherit[i]).not.toBeUndefined();
     }
-    releaseMark(m);
 
-    // Verified inherited pipe placed at fd 5 (leaving fd 3 and 4 unoccupied) yields a dense array.
     const gapPipe = makeRawMacPipe();
     const gapScript = path.join(tmpDir, 'dense-gap.mjs');
     fs.writeFileSync(gapScript, `
-      import { childStdio, newMark, releaseMark } from ${JSON.stringify(END_TREE_ENTRY)};
+      import { newMark, startIn } from ${JSON.stringify(END_TREE_ENTRY)};
       const m = newMark();
-      const s = childStdio('pipe', m);
-      console.log(JSON.stringify({ len: s.length, s, hasHoles: s.some((v) => v === undefined) }));
-      releaseMark(m);
+      startIn(m, { stdio: 'pipe' }, (o) => {
+        console.log(JSON.stringify({ len: o.stdio.length, s: o.stdio, hasHoles: o.stdio.some((v) => v === undefined) }));
+        return { pid: undefined };
+      });
     `);
     try {
       const myPipes = gapPipe.pipeHandlesOf(process.pid);
@@ -456,6 +483,25 @@ describe.skipIf(!IS_MAC)('macOS inherited pipe mark (fnetai/end-tree#7)', () => 
       expect(out.s[5]).toBe(5);
     } finally {
       gapPipe.close();
+    }
+  });
+
+  test('startIn preserves deleted env keys when options.env omits a key from process.env', async () => {
+    const key = 'END_TREE_DELETED_TEST_KEY';
+    const prev = process.env[key];
+    process.env[key] = 'should-be-gone';
+    try {
+      const customEnv = { ...process.env };
+      delete customEnv[key];
+      let sawKey = true;
+      startIn(newMark(), { env: customEnv, stdio: 'ignore' }, (o) => {
+        sawKey = key in o.env;
+        return { pid: undefined };
+      });
+      expect(sawKey).toBe(false);
+    } finally {
+      if (prev === undefined) delete process.env[key];
+      else process.env[key] = prev;
     }
   });
 });

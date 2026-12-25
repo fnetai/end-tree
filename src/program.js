@@ -4,7 +4,8 @@
  */
 import { SPEC } from './constants.js';
 import { GRACE, endTree, endTreeNow, endings } from './end-trees.js';
-import { closeUnitPipe, closeUnitPipeRead, createUnitPipe, currentWindowsFiletime, followOnWindows, hasLiveWindowsJobs, hasPipeSupport, ignores, isForeground, knowsOrigins, readTable, releaseOnWindows, startOf, unitPipeHasReader, verifyPipeFd } from './machine.js';
+import { currentWindowsFiletime, followOnWindows, hasLiveWindowsJobs, ignores, isForeground, knowsOrigins, readTable, releaseOnWindows, startOf } from './machine.js';
+import { closeAllPipes, handlesFor, prunePipes, startWithPipe } from './pipes.js';
 import { Tree } from './tree.js';
 
 const builtin = (name) => process.getBuiltinModule(`node:${name}`);
@@ -42,8 +43,7 @@ shared.maxGrace ??= SPEC.GRACE;
 shared.rootArmed ??= false;
 shared.rootLeaves ??= false;
 shared.exiting ??= false;
-shared.unitPipes ??= new Map(); // unitMark -> { rfd, wfd, handle }
-shared.unitChildren ??= new Map(); // parentMark -> Set<childMark>
+shared.pipes ??= new Set(); // { handle, wfd, rfd: -1, marks: Set<string> }
 
 const managers = new Set();
 const running = new Map(); // child process -> { grace, mark, blind, root, seen, starts }
@@ -102,248 +102,23 @@ const line = (step) => {
   return out.join(SPEC.FNET_RUNS_SEP);
 };
 
-/** Normalize a step mark (string or array of enclosing marks) into an ordered non-empty array. */
-const stepList = (step) => (Array.isArray(step) ? step : [step]).filter(Boolean);
-
-/** Innermost unit mark for a command: last entry in `step`, or this program's own mark. */
-const innerUnitMark = (step) => {
-  const list = stepList(step);
-  return list.length > 0 ? list[list.length - 1] : mark();
-};
-
-/** Record ancestor -> child unit mark relationships so outer steps match inner unit pipes. */
-function recordUnitHierarchy(step) {
-  const chain = [mark()];
-  for (const one of stepList(step)) {
-    if (!chain.includes(one)) chain.push(one);
-  }
-  for (let i = 0; i < chain.length - 1; i++) {
-    let children = shared.unitChildren.get(chain[i]);
-    if (!children) {
-      children = new Set();
-      shared.unitChildren.set(chain[i], children);
-    }
-    children.add(chain[i + 1]);
-  }
-}
-
-/** Collect `unitMark` and all descendant unit marks recorded under it. */
-function collectUnitMarks(rootMark) {
-  const seen = new Set();
-  const stack = [rootMark];
-  while (stack.length > 0) {
-    const cur = stack.pop();
-    if (!cur || seen.has(cur)) continue;
-    seen.add(cur);
-    const children = shared.unitChildren.get(cur);
-    if (children) for (const next of children) if (!seen.has(next)) stack.push(next);
-  }
-  return seen;
-}
-
-/** Pipe handles belonging to `step` (including its inner units), or all of this program's pipes when `whole`. */
-function handlesFor(step, whole = false) {
-  const out = new Set();
-  if (!hasPipeSupport() || shared.unitPipes.size === 0) return out;
-  if (whole) {
-    for (const entry of shared.unitPipes.values()) out.add(entry.handle);
-    return out;
-  }
-  if (!step) return out;
-  for (const unit of collectUnitMarks(step)) {
-    const entry = shared.unitPipes.get(unit);
-    if (entry) out.add(entry.handle);
-  }
-  return out;
-}
-
-/** Ensure a unit pipe exists for `unitMark` on macOS (returns null elsewhere). */
-function ensureUnitPipe(unitMark) {
-  if (!hasPipeSupport()) return null;
-  let entry = shared.unitPipes.get(unitMark);
-  if (entry && !entry.released) return entry;
-  if (entry && entry.released && !unitPipeHasReader(entry)) {
-    closeUnitPipe(entry);
-    shared.unitPipes.delete(unitMark);
-    pruneUnitFromHierarchy(unitMark);
-  }
-  entry = createUnitPipe();
-  if (entry) {
-    entry.released = false;
-    shared.unitPipes.set(unitMark, entry);
-  }
-  return entry;
-}
-
-/** Remove `unit` from `shared.unitChildren` both as a key and as a member of every parent set. */
-function pruneUnitFromHierarchy(unit) {
-  shared.unitChildren.delete(unit);
-  for (const [parent, children] of shared.unitChildren) {
-    children.delete(unit);
-    if (children.size === 0) shared.unitChildren.delete(parent);
-  }
-}
-
-/** Close write ends of released unit pipes once no process holds their read end anymore. */
-function pruneReleasedPipes() {
-  if (!hasPipeSupport() || shared.unitPipes.size === 0) return;
-  for (const [unit, entry] of shared.unitPipes) {
-    if (!entry.released || entry.rfd >= 0) continue;
-    if (!unitPipeHasReader(entry)) {
-      closeUnitPipe(entry);
-      shared.unitPipes.delete(unit);
-      pruneUnitFromHierarchy(unit);
-    }
-  }
-}
-
-/** Close and drop finished unit pipes that are no longer referenced by any live child. */
-function closeUnitPipesFor(rootMark, { all = false } = {}) {
-  if (!hasPipeSupport() || shared.unitPipes.size === 0) return;
-  pruneReleasedPipes();
-  if (all) {
-    for (const entry of shared.unitPipes.values()) closeUnitPipe(entry);
-    shared.unitPipes.clear();
-    shared.unitChildren.clear();
-    return;
-  }
-  if (!rootMark || rootMark === shared.id) return;
-  const targets = collectUnitMarks(rootMark);
-  // Keep pipes alive if any remaining live child still runs inside one of these marks.
-  for (const info of running.values()) {
-    if (info.mark && targets.has(info.mark)) return;
-  }
-  for (const unit of targets) {
-    if (unit === shared.id) continue;
-    const entry = shared.unitPipes.get(unit);
-    if (entry) {
-      closeUnitPipe(entry);
-      shared.unitPipes.delete(unit);
-    }
-    pruneUnitFromHierarchy(unit);
-  }
-}
+/** The environment for a command. Whoever starts a process and gives it to `follow` starts it with this. */
+export const childEnv = (env, step) => ({ ...process.env, ...env, [SPEC.FNET_RUNS_ENV]: marks(step) });
 
 /**
- * Releases a unit's pipe descriptors when a step ends normally without calling `endChildren()`.
- * Closes the parent's read end immediately; closes the write end too if no child/orphan still holds
- * the read end, otherwise keeps the write end alive until the reader exits so the kernel handle
- * cannot be reused.
+ * Starts a command with a per-command inherited pipe mark on macOS (keeping `childEnv()` unchanged
+ * for existing callers). Builds `env` (from `options.env ?? process.env` plus `FNET_RUNS` and
+ * `FNET_RUN_FDS`) and dense `stdio` together, invokes `spawnFn(opts)`, closes the parent's read end
+ * immediately, and keeps the write end only while the kernel reports a live reader.
  */
-export function releaseMark(step) {
-  if (!hasPipeSupport() || !step || step === shared.id) return;
-  pruneReleasedPipes();
-  const targets = collectUnitMarks(step);
-  for (const unit of targets) {
-    if (unit === shared.id) continue;
-    const entry = shared.unitPipes.get(unit);
-    if (!entry) continue;
-    let stillRunning = false;
-    for (const info of running.values()) {
-      if (info.mark === unit) {
-        stillRunning = true;
-        break;
-      }
-    }
-    if (stillRunning) continue;
-    entry.released = true;
-    closeUnitPipeRead(entry);
-    if (!unitPipeHasReader(entry)) {
-      closeUnitPipe(entry);
-      shared.unitPipes.delete(unit);
-      pruneUnitFromHierarchy(unit);
-    }
-  }
-}
-
-const VALID_HANDLE_RE = /^[0-9a-f]{1,16}$/;
-
-/** Parse and verify inherited `FNET_RUN_FDS` entries against this process's own open pipe descriptors. */
-function verifiedInheritedFds() {
-  if (!hasPipeSupport()) return [];
-  const raw = process.env[SPEC.FNET_RUN_FDS_ENV];
-  if (!raw) return [];
-  const ownHandles = new Set();
-  for (const entry of shared.unitPipes.values()) ownHandles.add(entry.handle);
-  const seenFds = new Set();
-  const seenHandles = new Set();
-  const out = [];
-  for (const part of raw.split(SPEC.FNET_RUN_FDS_SEP)) {
-    const eq = part.indexOf(SPEC.FNET_RUN_FD_KV);
-    if (eq <= 0) continue;
-    const fdStr = part.slice(0, eq);
-    const handle = part.slice(eq + 1);
-    if (!/^\d+$/.test(fdStr) || !VALID_HANDLE_RE.test(handle)) continue;
-    const fd = Number(fdStr);
-    if (!Number.isInteger(fd) || fd < 3 || fd > 65535 || seenFds.has(fd)) continue;
-    if (ownHandles.has(handle) || seenHandles.has(handle)) continue;
-    if (!verifyPipeFd(fd, handle)) continue;
-    seenFds.add(fd);
-    seenHandles.add(handle);
-    out.push({ fd, handle });
-  }
-  return out;
-}
-
-function normalizeStdio(stdio) {
-  if (Array.isArray(stdio)) return [...stdio];
-  if (stdio === 'inherit' || stdio === 'ignore' || stdio === 'pipe') return [stdio, stdio, stdio];
-  return ['pipe', 'pipe', 'pipe'];
-}
-
-function allocateChildFd(inherited, baseStdio) {
-  const used = new Set(inherited.map((item) => item.fd));
-  for (let i = 3; i < baseStdio.length; i++) {
-    if (baseStdio[i] !== undefined) used.add(i);
-  }
-  let fd = 3;
-  while (used.has(fd)) fd++;
-  return fd;
-}
-
-/**
- * The environment for a command. Whoever starts a process and gives it to `follow` starts it with this.
- * On macOS, also sets `FNET_RUN_FDS` with verified inherited mark pipes plus this unit's read-end descriptor.
- */
-export function childEnv(env, step, options) {
-  const out = { ...process.env, ...env, [SPEC.FNET_RUNS_ENV]: marks(step) };
-  if (hasPipeSupport()) {
-    recordUnitHierarchy(step);
-    const inherited = verifiedInheritedFds();
-    const unit = ensureUnitPipe(innerUnitMark(step));
-    const pairs = inherited.map((item) => `${item.fd}${SPEC.FNET_RUN_FD_KV}${item.handle}`);
-    if (unit) {
-      const nextFd = allocateChildFd(inherited, normalizeStdio(options?.stdio));
-      pairs.push(`${nextFd}${SPEC.FNET_RUN_FD_KV}${unit.handle}`);
-    }
-    if (pairs.length > 0) out[SPEC.FNET_RUN_FDS_ENV] = pairs.join(SPEC.FNET_RUN_FDS_SEP);
-    else delete out[SPEC.FNET_RUN_FDS_ENV];
-  }
-  return out;
-}
-
-/**
- * Extends a `child_process.spawn` / `Bun.spawn` `stdio` option with verified inherited mark pipes and
- * this unit's read-end pipe on macOS. Returns `stdio` unchanged on other platforms or when FFI is unavailable.
- */
-export function childStdio(stdio, step) {
-  if (!hasPipeSupport()) return stdio;
-  recordUnitHierarchy(step);
-  const inherited = verifiedInheritedFds();
-  const unit = ensureUnitPipe(innerUnitMark(step));
-  if (inherited.length === 0 && !unit) return stdio;
-  const out = normalizeStdio(stdio);
-  for (const { fd } of inherited) {
-    if (out[fd] === undefined) out[fd] = fd;
-  }
-  if (unit) {
-    const nextFd = allocateChildFd(inherited, out);
-    out[nextFd] = unit.rfd;
-  }
-  for (let i = 3; i < out.length; i++) {
-    if (out[i] === undefined) out[i] = 'ignore';
-  }
-  return out;
+export function startIn(step, options, spawnFn) {
+  return startWithPipe(shared, {
+    step,
+    programMark: mark(),
+    marksFn: marks,
+    options: options || {},
+    spawnFn,
+  });
 }
 
 /**
@@ -391,11 +166,11 @@ const hasEnded = (child) => (child.exitCode ?? child.signalCode ?? null) !== nul
 
 /** What a tree has to know about a command. */
 const rootOf = (child, group = false) => ({ pid: child.pid, started: hasEnded(child) ? null : startOf(child.pid), group, get ended() { return hasEnded(child); } });
-const treeOf = (children, { starts: before = [], mark: one = null, handles = null, others = [], whole = false, own = whole } = {}) => new Tree({
+const treeOf = (children, { starts: before = [], mark: one = null, others = [], whole = false, own = whole } = {}) => new Tree({
   roots: [...children.map((child) => running.get(child)?.root ?? rootOf(child)), ...others],
   starts: [...before, ...children.flatMap((child) => [...(running.get(child)?.seen?.starts ?? [])])],
   mark: one,
-  handles: handles ?? handlesFor(one, whole),
+  handles: handlesFor(shared, one, whole),
   allGroups: shared.groups,
   whole,
   own,
@@ -425,7 +200,8 @@ async function endAll({ heard, signalled, signalName = null }) {
     ownChildren.delete(child);
     if (child.pid) releaseOnWindows(child.pid);
   }
-  if (running.size === 0 && ownChildren.size === 0) closeUnitPipesFor(null, { all: true });
+  prunePipes(shared);
+  if (leaving && running.size === 0 && ownChildren.size === 0) closeAllPipes(shared);
 }
 const OURS = Symbol('a command that asks whether it may go on');
 
@@ -602,7 +378,7 @@ function lookIn(ms) {
 
 function lookAround() {
   look = null;
-  pruneReleasedPipes();
+  prunePipes(shared);
   const table = readTable();
   for (const { seen } of running.values()) if (table) seen?.update(table);
   if (running.size === 0) return;
@@ -783,10 +559,7 @@ export function follow(child, { grace = GRACE, mark: step = null, marks: extraMa
   if (meta?.marks) for (const m of meta.marks) if (m) mergedMarks.add(m);
   followOnWindows(child.pid, mergedMarks, meta?.spawnedAt ?? null);
   const root = rootOf(child, group);
-  if (extraMarks) recordUnitHierarchy(extraMarks);
-  else if (step) recordUnitHierarchy(step);
-  const unitHandles = handlesFor(step || mark(), false);
-  running.set(child, { grace, mark: step, blind: onBlind, root, starts, seen: knowsOrigins() ? new Tree({ roots: [root], handles: unitHandles, allGroups: shared.groups }) : null });
+  running.set(child, { grace, mark: step, blind: onBlind, root, starts, seen: knowsOrigins() ? new Tree({ roots: [root], allGroups: shared.groups }) : null });
   if (group) shared.groups.add(child.pid);
   if (root.started) {
     remember([root.started]);
@@ -817,6 +590,7 @@ function forget(child) {
   ownChildren.delete(child);
   const removed = running.delete(child);
   if (child.pid) releaseOnWindows(child.pid);
+  prunePipes(shared);
   if (removed) listenNoMore();
 }
 
@@ -849,7 +623,7 @@ export async function endChildren(children, { grace = GRACE, mark: step = null, 
       ownChildren.delete(child);
       if (child.pid) releaseOnWindows(child.pid);
     }
-    closeUnitPipesFor(step);
+    prunePipes(shared);
     listenNoMore();
   });
 }

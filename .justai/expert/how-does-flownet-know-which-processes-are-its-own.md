@@ -71,14 +71,17 @@ can be ended and what another left stays.
 On macOS the second way needs the chain of who started whom, so while commands run their trees are looked at:
 20 milliseconds after one starts, and more and more seldom, down to once a second. When a system program
 (`/bin/sleep 60 &`) loses its origin because its shell exited in the very moment it started it, `@fnet/end-tree`
-uses a second form of the mark on macOS: each innermost unit that starts a command holds the write end of a
-pipe (with `FD_CLOEXEC`) and passes the read end to its commands alongside `FNET_RUN_FDS` (`fd=hexhandle,...`).
+uses a second form of the mark on macOS: each command started with `startIn(step, options, spawnFn)` gets one
+pipe whose read end is passed to the command alongside `FNET_RUN_FDS` (`fd=hexhandle,...`). The parent closes
+its own read end immediately and holds only the write end (with `FD_CLOEXEC`) until the kernel reports no reader
+remains (`pipe_peerhandle == 0`), so the handle cannot be reused while any child or orphan still holds it.
 Before trusting or forwarding any entry from `FNET_RUN_FDS`, a process verifies via `PROC_PIDFDPIPEINFO` that
 its own descriptor at that number is a pipe with that exact `pipe_handle`, keeps verified outer descriptors at
-their existing numbers, and adds its own read end on the next free number (`>= 3`). On lookup, macOS checks
+their existing numbers, and adds its new read end on the next free number (`>= 3`). On lookup, macOS checks
 pipe handles only for unmatched processes in our group or a command's group whose environment is hidden, whose
 parent is `1`, and whose origin is `1` or no longer alive. Programs that close all descriptors (`ssh`, Python
 `subprocess` with `close_fds=True`, likely `sudo`) remain covered by parent, origin, and `FNET_RUNS` only.
+`childEnv()` itself never opens a pipe.
 
 ## No `ps`
 
