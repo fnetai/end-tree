@@ -55,6 +55,42 @@ export function readTable() {
 /** Does it say who started a process, also when that one has ended? */
 export const knowsOrigins = () => process.platform === 'darwin' && mac() !== null;
 
+/** Does this machine support matching inherited pipe descriptors (macOS kernel)? */
+export const hasPipeSupport = () => process.platform === 'darwin' && mac() !== null;
+
+/** Create a unit pipe on macOS (write end held by parent with FD_CLOEXEC; read end moved to >= 10 with F_DUPFD_CLOEXEC). */
+export function createUnitPipe() {
+  return process.platform === 'darwin' && mac() ? mac().createUnitPipe() : null;
+}
+
+/** Close both ends of a unit pipe returned by `createUnitPipe()`. */
+export function closeUnitPipe(unitPipe) {
+  if (unitPipe && process.platform === 'darwin' && mac()) mac().closeUnitPipe(unitPipe);
+}
+
+/** Close only the read end of a unit pipe so only live children/orphans hold it. */
+export function closeUnitPipeRead(unitPipe) {
+  if (unitPipe && process.platform === 'darwin' && mac()) mac().closeUnitPipeRead(unitPipe);
+}
+
+/** True iff any process still holds the read end of this unit pipe (kernel `pipe_peerhandle != 0`). */
+export function unitPipeHasReader(unitPipe) {
+  if (!unitPipe || process.platform !== 'darwin' || !mac()) return false;
+  return mac().unitPipeHasReader(unitPipe);
+}
+
+/** True iff `fd` in the current process is an open pipe whose `pipe_handle` equals hex string `handle`. */
+export function verifyPipeFd(fd, handle) {
+  if (process.platform !== 'darwin' || !mac()) return false;
+  return mac().pipeHandle(process.pid, fd) === handle;
+}
+
+/** True iff `pid` holds any open pipe whose `pipe_handle` is in `handles`. */
+export function hasAnyPipeHandle(pid, handles) {
+  if (!handles || handles.size === 0 || process.platform !== 'darwin' || !mac()) return false;
+  return mac().hasAnyPipeHandle(pid, handles);
+}
+
 /** `started` of one process, or null. */
 export function startOf(pid) {
   if (process.platform === 'linux') return statOf(pid)?.started ?? null;
@@ -194,7 +230,8 @@ let kernel;
 function mac() {
   if (kernel !== undefined) return kernel;
   try {
-    kernel = openKernel(builtin('bun:ffi').dlopen);
+    const ffi = builtin('bun:ffi');
+    kernel = openKernel(ffi.dlopen, ffi.ptr);
     selectedBackend = 'kernel';
   } catch (error) {
     kernel = null; // Not Bun, or it is not allowed here
@@ -204,16 +241,34 @@ function mac() {
   return kernel;
 }
 
-function openKernel(dlopen) {
+function openKernel(dlopen, ptr) {
+  const isArm64 = process.arch === 'arm64';
   const { symbols } = dlopen('/usr/lib/libSystem.B.dylib', {
     proc_listallpids: { args: ['ptr', 'i32'], returns: 'i32' },
     proc_pidinfo: { args: ['i32', 'i32', 'u64', 'ptr', 'i32'], returns: 'i32' },
+    proc_pidfdinfo: { args: ['i32', 'i32', 'i32', 'ptr', 'i32'], returns: 'i32' },
+    pipe: { args: ['ptr'], returns: 'i32' },
+    close: { args: ['i32'], returns: 'i32' },
+    // On macOS arm64 ABI, variadic fcntl's 3rd arg is passed on the stack rather than in a register.
+    // Padding with six dummy u64 args fills x2..x7 so the real arg lands at the top of the stack.
+    fcntl: isArm64
+      ? { args: ['i32', 'i32', 'u64', 'u64', 'u64', 'u64', 'u64', 'u64', 'i32'], returns: 'i32' }
+      : { args: ['i32', 'i32', 'i32'], returns: 'i32' },
     sysctl: { args: ['ptr', 'u32', 'ptr', 'ptr', 'ptr', 'usize'], returns: 'i32' },
   });
+  const fcntlInt = isArm64
+    ? (fd, cmd, arg) => symbols.fcntl(fd, cmd, 0n, 0n, 0n, 0n, 0n, 0n, arg)
+    : (fd, cmd, arg) => symbols.fcntl(fd, cmd, arg);
   const short = new Uint32Array(16); // struct proc_bsdshortinfo: pid, ppid, pgid, status, ...
   const bsd = new DataView(new ArrayBuffer(136)); // struct proc_bsdinfo: pbi_pgid@100, e_tpgid@112 (PROC_PIDTBSDINFO = 3)
   const unique = new BigUint64Array(7); // struct proc_uniqidentifierinfo: uuid, p_uniqueid, p_puniqueid, ...
   const about = new DataView(new ArrayBuffer(648)); // struct kinfo_proc
+  const pipeFdInfo = new ArrayBuffer(184); // struct pipe_fdinfo: pipe_handle@160
+  const pipeFdInfoView = new DataView(pipeFdInfo);
+  const pipeFdInfoBytes = new Uint8Array(pipeFdInfo);
+  let fdListBuf = new ArrayBuffer(1024);
+  let fdListBytes = new Uint8Array(fdListBuf);
+  let fdListView = new DataView(fdListBuf);
   const ask = (mib, into) => {
     const length = new BigUint64Array([BigInt(into.byteLength)]);
     return symbols.sysctl(new Int32Array(mib), mib.length, into, length, null, 0) === 0 ? Number(length[0]) : 0;
@@ -254,6 +309,77 @@ function openKernel(dlopen) {
       const pgid = bsd.getUint32(100, true);
       const tpgid = bsd.getUint32(112, true);
       return tpgid > 0 && tpgid === pgid;
+    },
+    pipeHandle(pid, fd) {
+      // PROC_PIDFDPIPEINFO = 6, sizeof(struct pipe_fdinfo) = 184, offsetof(pipe_handle) = 160
+      if (symbols.proc_pidfdinfo(pid, fd, 6, ptr(pipeFdInfoBytes), 184) !== 184) return null;
+      return pipeFdInfoView.getBigUint64(160, true).toString(16);
+    },
+    hasAnyPipeHandle(pid, handles) {
+      const needed = symbols.proc_pidinfo(pid, 1, 0, null, 0); // PROC_PIDLISTFDS = 1
+      if (needed <= 0) return false;
+      const cap = needed + 64 * 8;
+      if (fdListBuf.byteLength < cap) {
+        fdListBuf = new ArrayBuffer(Math.max(cap, fdListBuf.byteLength * 2));
+        fdListBytes = new Uint8Array(fdListBuf);
+        fdListView = new DataView(fdListBuf);
+      }
+      const got = symbols.proc_pidinfo(pid, 1, 0, ptr(fdListBytes), fdListBuf.byteLength);
+      if (got <= 0) return false;
+      const count = Math.floor(got / 8);
+      for (let i = 0; i < count; i++) {
+        if (fdListView.getUint32(i * 8 + 4, true) !== 6) continue; // PROX_FDTYPE_PIPE = 6
+        const fd = fdListView.getInt32(i * 8, true);
+        const handle = all.pipeHandle(pid, fd);
+        if (handle && handles.has(handle)) return true;
+      }
+      return false;
+    },
+    createUnitPipe() {
+      const fds = new Int32Array(2);
+      if (symbols.pipe(ptr(fds)) !== 0) return null;
+      let [rfd, wfd] = fds;
+      if (fcntlInt(wfd, 2, 1) === -1) { // F_SETFD = 2, FD_CLOEXEC = 1
+        symbols.close(rfd);
+        symbols.close(wfd);
+        return null;
+      }
+      const hi = fcntlInt(rfd, 67, 10); // F_DUPFD_CLOEXEC = 67, min_fd = 10
+      if (hi !== -1) {
+        symbols.close(rfd);
+        rfd = hi;
+      } else {
+        fcntlInt(rfd, 2, 1);
+      }
+      const handle = all.pipeHandle(process.pid, rfd);
+      if (!handle) {
+        symbols.close(rfd);
+        symbols.close(wfd);
+        return null;
+      }
+      return { rfd, wfd, handle };
+    },
+    closeUnitPipeRead(unitPipe) {
+      if (unitPipe.rfd >= 0) {
+        symbols.close(unitPipe.rfd);
+        unitPipe.rfd = -1;
+      }
+    },
+    unitPipeHasReader(unitPipe) {
+      if (unitPipe.wfd < 0) return false;
+      // offsetof(struct pipe_fdinfo, pipeinfo.pipe_peerhandle) = 168
+      if (symbols.proc_pidfdinfo(process.pid, unitPipe.wfd, 6, ptr(pipeFdInfoBytes), 184) !== 184) return false;
+      return pipeFdInfoView.getBigUint64(168, true) !== 0n;
+    },
+    closeUnitPipe(unitPipe) {
+      if (unitPipe.rfd >= 0) {
+        symbols.close(unitPipe.rfd);
+        unitPipe.rfd = -1;
+      }
+      if (unitPipe.wfd >= 0) {
+        symbols.close(unitPipe.wfd);
+        unitPipe.wfd = -1;
+      }
     },
   };
   if (!all.row(process.pid)) throw new Error('not the structures we know');

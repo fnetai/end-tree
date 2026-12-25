@@ -20,5 +20,8 @@ export const SPEC = Object.freeze({
   }),
   FNET_RUNS_ENV: 'FNET_RUNS',
   FNET_RUNS_SEP: ':',
+  FNET_RUN_FDS_ENV: 'FNET_RUN_FDS',
+  FNET_RUN_FDS_SEP: ',',
+  FNET_RUN_FD_KV: '=',
   MEETING_PREFIX: 'fnet-ending-',
 });

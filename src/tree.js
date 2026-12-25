@@ -1,4 +1,4 @@
-import { carriers, hides } from './machine.js';
+import { carriers, hasAnyPipeHandle, hasPipeSupport, hides } from './machine.js';
 
 /**
  * Commands, and every process that comes from them. Whether one does is never guessed:
@@ -26,18 +26,21 @@ export class Tree {
   #allGroups;
   #whole;
   #own;
+  #handles;
 
   /**
    * - `roots`: the commands, { pid, started, group }; they may have ended.
    * - `starts`: `started` of commands of which nothing else is known any more.
    * - `mark`: what everything from these commands has in its environment.
+   * - `handles`: macOS unit pipe handles (hex strings) inherited by commands in this tree.
    * - `allGroups`: every group that this program ever made for a command.
    * - `whole`: it is the tree of the program itself, which is ending.
    * - `own`: with `whole`, false leaves out what the program started itself.
    */
-  constructor({ roots, starts = [], mark = null, allGroups = new Set(), whole = false, own = whole }) {
+  constructor({ roots, starts = [], mark = null, handles = null, allGroups = new Set(), whole = false, own = whole }) {
     this.roots = roots;
     this.#mark = mark;
+    this.#handles = handles && handles.size > 0 ? handles : null;
     this.#groups = new Set(roots.filter((root) => root.group).map((root) => root.pid));
     this.#allGroups = allGroups;
     this.#whole = whole;
@@ -70,14 +73,26 @@ export class Tree {
       else if (group) this.#groups.delete(pid);
     }
     if (this.#mark) carriers([...others.keys()].filter((pid) => near(others.get(pid))), this.#mark).forEach(take);
-    if (this.#whole && ours === process.pid && this.#kept.size > 0) {
+    const checkAlone = this.#whole && ours === process.pid && this.#kept.size > 0;
+    const checkHandles = Boolean(this.#handles && hasPipeSupport());
+    let allLiving = null;
+    if (checkAlone || checkHandles) {
+      allLiving = new Set([...table.values()].map((one) => one.started));
+    }
+    if (checkAlone) {
       const first = Math.min(...[...this.#kept].map(Number));
-      const living = new Set([...table.values()].map((one) => one.started));
       // The first of a shell pipeline leads the group of its neighbours, and does not write to the terminal.
       const alone = Boolean(process.stdout?.isTTY);
       for (const [pid, one] of others) {
-        const lost = one.origin === '1' || (alone && !living.has(one.origin));
+        const lost = one.origin === '1' || (alone && !allLiving.has(one.origin));
         if (lost && one.parent === 1 && one.group === ours && Number(one.started) > first && hides(pid)) take(pid);
+      }
+    }
+    if (checkHandles) {
+      for (const [pid, one] of others) {
+        if (!near(one) || one.parent !== 1) continue;
+        const lost = one.origin === '1' || !allLiving.has(one.origin);
+        if (lost && hides(pid) && hasAnyPipeHandle(pid, this.#handles)) take(pid);
       }
     }
     if (this.#own) {

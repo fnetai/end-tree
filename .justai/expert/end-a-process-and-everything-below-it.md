@@ -154,16 +154,25 @@ counts. `exit:` of `@fnet/shell-flow` is built on it.
 ## One step of several
 
 ```js
-import { Run, childEnv, endChildren, follow, newMark } from '@fnet/end-tree';
+import { Run, childEnv, childStdio, endChildren, follow, newMark, releaseMark } from '@fnet/end-tree';
 
 const run = new Run();
 const step = newMark();
 const starts = new Set();
 await run.mayGoOn(); // never resolves when the program is leaving: nothing starts any more
-const child = spawn('sh', ['-c', command], { env: childEnv({}, step) });
+const child = spawn('sh', ['-c', command], {
+  env: childEnv({}, step),
+  stdio: childStdio('pipe', step),
+});
 follow(child, { ours: true, mark: step, starts });
 await endChildren([child], { mark: step, starts, silent: false }); // with what this step left behind, and no other
+releaseMark(step); // optional after a normal step exit with no endChildren() call
 ```
+
+On macOS, `childStdio(stdio, step)` attaches verified inherited `FNET_RUN_FDS` pipes and this unit's
+read-end descriptor (always returning a dense array when adding descriptors); on other platforms it
+returns `stdio` unchanged. `releaseMark(step)` closes the parent's read end when a step ends normally
+and closes the write end once no child or orphan still holds the read end.
 
 Pass `starts` when a group runs several commands in sequence: on macOS, if an earlier command started
 a system program (such as `/bin/sleep`) and exited before the group timed out, `starts` preserves the
