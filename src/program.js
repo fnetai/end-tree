@@ -5,6 +5,7 @@
 import { SPEC } from './constants.js';
 import { GRACE, endTree, endTreeNow, endings } from './end-trees.js';
 import { currentWindowsFiletime, followOnWindows, hasLiveWindowsJobs, ignores, isForeground, knowsOrigins, readTable, releaseOnWindows, startOf } from './machine.js';
+import { closeAllPipes, handlesFor, prunePipes, startWithPipe } from './pipes.js';
 import { Tree } from './tree.js';
 
 const builtin = (name) => process.getBuiltinModule(`node:${name}`);
@@ -42,6 +43,7 @@ shared.maxGrace ??= SPEC.GRACE;
 shared.rootArmed ??= false;
 shared.rootLeaves ??= false;
 shared.exiting ??= false;
+shared.pipes ??= new Set(); // { handle, wfd, rfd: -1, marks: Set<string> }
 
 const managers = new Set();
 const running = new Map(); // child process -> { grace, mark, blind, root, seen, starts }
@@ -104,6 +106,22 @@ const line = (step) => {
 export const childEnv = (env, step) => ({ ...process.env, ...env, [SPEC.FNET_RUNS_ENV]: marks(step) });
 
 /**
+ * Starts a command with a per-command inherited pipe mark on macOS (keeping `childEnv()` unchanged
+ * for existing callers). Builds `env` (from `options.env ?? process.env` plus `FNET_RUNS` and
+ * `FNET_RUN_FDS`) and dense `stdio` together, invokes `spawnFn(opts)`, closes the parent's read end
+ * immediately, and keeps the write end only while the kernel reports a live reader.
+ */
+export function startIn(step, options, spawnFn) {
+  return startWithPipe(shared, {
+    step,
+    programMark: mark(),
+    marksFn: marks,
+    options: options || {},
+    spawnFn,
+  });
+}
+
+/**
  * The folder of a whole tree of programs, named by the mark of the topmost. It exists only while they end: each
  * writes its number in it, and those above leave what is below that number to it.
  */
@@ -152,6 +170,7 @@ const treeOf = (children, { starts: before = [], mark: one = null, others = [], 
   roots: [...children.map((child) => running.get(child)?.root ?? rootOf(child)), ...others],
   starts: [...before, ...children.flatMap((child) => [...(running.get(child)?.seen?.starts ?? [])])],
   mark: one,
+  handles: handlesFor(shared, one, whole),
   allGroups: shared.groups,
   whole,
   own,
@@ -181,6 +200,8 @@ async function endAll({ heard, signalled, signalName = null }) {
     ownChildren.delete(child);
     if (child.pid) releaseOnWindows(child.pid);
   }
+  prunePipes(shared);
+  if (leaving && running.size === 0 && ownChildren.size === 0) closeAllPipes(shared);
 }
 const OURS = Symbol('a command that asks whether it may go on');
 
@@ -357,6 +378,7 @@ function lookIn(ms) {
 
 function lookAround() {
   look = null;
+  prunePipes(shared);
   const table = readTable();
   for (const { seen } of running.values()) if (table) seen?.update(table);
   if (running.size === 0) return;
@@ -568,6 +590,7 @@ function forget(child) {
   ownChildren.delete(child);
   const removed = running.delete(child);
   if (child.pid) releaseOnWindows(child.pid);
+  prunePipes(shared);
   if (removed) listenNoMore();
 }
 
@@ -600,6 +623,7 @@ export async function endChildren(children, { grace = GRACE, mark: step = null, 
       ownChildren.delete(child);
       if (child.pid) releaseOnWindows(child.pid);
     }
+    prunePipes(shared);
     listenNoMore();
   });
 }

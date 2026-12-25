@@ -154,16 +154,22 @@ counts. `exit:` of `@fnet/shell-flow` is built on it.
 ## One step of several
 
 ```js
-import { Run, childEnv, endChildren, follow, newMark } from '@fnet/end-tree';
+import { Run, endChildren, follow, newMark, startIn } from '@fnet/end-tree';
 
 const run = new Run();
 const step = newMark();
 const starts = new Set();
 await run.mayGoOn(); // never resolves when the program is leaving: nothing starts any more
-const child = spawn('sh', ['-c', command], { env: childEnv({}, step) });
+const child = startIn(step, { stdio: 'pipe' }, (opts) => spawn('sh', ['-c', command], opts));
 follow(child, { ours: true, mark: step, starts });
 await endChildren([child], { mark: step, starts, silent: false }); // with what this step left behind, and no other
 ```
+
+On macOS, `startIn(step, options, spawnFn)` creates one pipe per command, merges `FNET_RUNS` and
+verified `FNET_RUN_FDS` into `options.env ?? process.env`, builds a dense `stdio` array with the
+pipe's read end, closes the parent's read end immediately after `spawnFn` returns (and the write end
+too if `spawnFn` throws or returns no `pid`), and prunes the write end automatically once the kernel
+reports no reader remains (`pipe_peerhandle == 0`). `childEnv()` stays unchanged and opens no pipe.
 
 Pass `starts` when a group runs several commands in sequence: on macOS, if an earlier command started
 a system program (such as `/bin/sleep`) and exited before the group timed out, `starts` preserves the

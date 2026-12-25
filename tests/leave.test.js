@@ -5,7 +5,9 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 
 const isWin = process.platform === 'win32';
-const DIST_ESM = path.resolve(import.meta.dir, '..', '.workspace', 'dist', 'default', 'esm', 'index.js');
+const DIST_BUN = path.resolve(import.meta.dir, '..', '.workspace', 'bun', 'dist', 'default', 'esm', 'index.js');
+const DIST_LEGACY = path.resolve(import.meta.dir, '..', '.workspace', 'dist', 'default', 'esm', 'index.js');
+const DIST_ESM = fs.existsSync(DIST_BUN) ? DIST_BUN : DIST_LEGACY;
 
 function runScript(code, { timeoutMs = 15_000, onSpawn } = {}) {
   return new Promise((resolve, reject) => {
