@@ -505,3 +505,60 @@ describe.skipIf(!IS_MAC)('macOS inherited pipe mark (fnetai/end-tree#7)', () => 
     }
   });
 });
+
+describe('startIn cross-platform behavior', () => {
+  test('runs child with FNET_RUNS containing step and matches childEnv on non-macOS', async () => {
+    const step = newMark();
+    const baseStdio = ['ignore', 'pipe', 'pipe'];
+    let seenOpts = null;
+    const child = startIn(step, { stdio: baseStdio }, (o) => {
+      seenOpts = o;
+      return spawn(
+        process.execPath,
+        [
+          '-e',
+          `console.log(JSON.stringify({ runs: process.env[${JSON.stringify(SPEC.FNET_RUNS_ENV)}] || '', fds: process.env[${JSON.stringify(SPEC.FNET_RUN_FDS_ENV)}] ?? null }))`,
+        ],
+        o
+      );
+    });
+    const out = JSON.parse(await waitLine(child.stdout));
+    await waitExit(child);
+    expect(child.exitCode).toBe(0);
+    expect(out.runs.split(SPEC.FNET_RUNS_SEP)).toContain(step);
+    if (process.platform === 'darwin') {
+      expect(typeof out.fds).toBe('string');
+      expect(out.fds.length).toBeGreaterThan(0);
+    } else {
+      expect(out.fds).toBeNull();
+      expect(seenOpts.stdio).toEqual(baseStdio);
+    }
+  });
+
+  test('preserves deleted env keys when options.env omits a key from process.env', () => {
+    const key = 'END_TREE_XPLAT_DELETED_KEY';
+    const prev = process.env[key];
+    process.env[key] = 'should-be-gone';
+    try {
+      const customEnv = { ...process.env };
+      delete customEnv[key];
+      let sawKey = true;
+      startIn(newMark(), { env: customEnv, stdio: 'ignore' }, (o) => {
+        sawKey = key in o.env;
+        return { pid: undefined };
+      });
+      expect(sawKey).toBe(false);
+    } finally {
+      if (prev === undefined) delete process.env[key];
+      else process.env[key] = prev;
+    }
+  });
+
+  test('propagates synchronous throws from spawnFn cleanly', () => {
+    expect(() =>
+      startIn(newMark(), { stdio: 'ignore' }, () => {
+        throw new Error('xplat-spawn-boom');
+      })
+    ).toThrow('xplat-spawn-boom');
+  });
+});
