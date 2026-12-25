@@ -39,6 +39,9 @@ queries:
   # Symptoms
   - "FNET_RUNS shows up in the environment of my program"
   - "A program I started beside the flow was ended"
+  - "How is a system program such as /bin/sleep found that a shell left in the background on macOS?"
+  - "What does FNET_RUN_FDS in the environment of my program mean?"
+  - "Why is descriptor 3 open in a command that a flow starts?"
 ---
 
 # How does Flownet know which processes are its own?
@@ -69,19 +72,41 @@ can be ended and what another left stays.
   whose parent has ended, lives on.
 
 On macOS the second way needs the chain of who started whom, so while commands run their trees are looked at:
-20 milliseconds after one starts, and more and more seldom, down to once a second. When a system program
-(`/bin/sleep 60 &`) loses its origin because its shell exited in the very moment it started it, `@fnet/end-tree`
-uses a second form of the mark on macOS: each command started with `startIn(step, options, spawnFn)` gets one
-pipe whose read end is passed to the command alongside `FNET_RUN_FDS` (`fd=hexhandle,...`). The parent closes
-its own read end immediately and holds only the write end (with `FD_CLOEXEC`) until the kernel reports no reader
-remains (`pipe_peerhandle == 0`), so the handle cannot be reused while any child or orphan still holds it.
-Before trusting or forwarding any entry from `FNET_RUN_FDS`, a process verifies via `PROC_PIDFDPIPEINFO` that
-its own descriptor at that number is a pipe with that exact `pipe_handle`, keeps verified outer descriptors at
-their existing numbers, and adds its new read end on the next free number (`>= 3`). On lookup, macOS checks
-pipe handles only for unmatched processes in our group or a command's group whose environment is hidden, whose
-parent is `1`, and whose origin is `1` or no longer alive. Programs that close all descriptors (`ssh`, Python
-`subprocess` with `close_fds=True`, likely `sudo`) remain covered by parent, origin, and `FNET_RUNS` only.
-`childEnv()` itself never opens a pipe.
+20 milliseconds after one starts, and more and more seldom, down to once a second.
+
+## A system program left in the background on macOS
+
+`/bin/sleep 60 &` as the last act of a shell: the shell can end in the very moment in which it starts the
+program. macOS then forgets who started it, the parent is gone, and the environment of a system program is
+hidden. All three ways are closed.
+
+For this case a command that is started with `startIn(step, options, spawnFn)` (since 0.4.0) gets a second
+form of the mark: the read end of a pipe. Everything below the command inherits it, and nobody else can have
+it. macOS tells which descriptors a process has open, for system programs too, so whoever holds this pipe is
+ours. It is looked up only for a process that has lost its parent and its origin, hides its environment, and is
+in the group of the run or in one made for a command.
+
+Who closes all descriptors (`ssh`, Python's `subprocess` with `close_fds=True`) is not found by this one, only
+by the three ways above. A command started with `childEnv()` alone has no pipe; there such a program can be
+left behind when the flow runs inside a script. When the program that ends leads its process group (typed in a
+terminal, run by a service), it is taken as well.
+
+## `FNET_RUN_FDS`, and why descriptor 3 is open
+
+On macOS a command started with `startIn()` finds one more open descriptor, 3 or the next free number, and a
+variable that names it:
+
+```text
+FNET_RUN_FDS=3=<handle of the pipe>,4=<handle of the pipe>
+```
+
+It is the mark described above, one for each Flownet program on the way down. Nothing is ever written to it, and
+a program need not care: `exec 3>&1` in a script simply replaces it. A Flownet program that starts others passes
+on what it got, but only after it has asked the system whether its descriptor really is that pipe; a wrong or old
+value is dropped. That way the outer program still knows what an inner one left behind after `kill -9`.
+
+Our own end stays open until no process holds the other one. As long as it is open the system cannot give the
+handle to another pipe. On Linux and Windows there is neither the descriptor nor the variable.
 
 ## No `ps`
 
