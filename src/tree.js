@@ -27,20 +27,23 @@ export class Tree {
   #whole;
   #own;
   #handles;
+  #releaseHandles;
 
   /**
    * - `roots`: the commands, { pid, started, group }; they may have ended.
    * - `starts`: `started` of commands of which nothing else is known any more.
    * - `mark`: what everything from these commands has in its environment.
    * - `handles`: macOS unit pipe handles (hex strings) inherited by commands in this tree.
+   * - `releaseHandles`: optional idempotent callback releasing held pipe entries once ending finishes.
    * - `allGroups`: every group that this program ever made for a command.
    * - `whole`: it is the tree of the program itself, which is ending.
    * - `own`: with `whole`, false leaves out what the program started itself.
    */
-  constructor({ roots, starts = [], mark = null, handles = null, allGroups = new Set(), whole = false, own = whole }) {
+  constructor({ roots, starts = [], mark = null, handles = null, releaseHandles = null, allGroups = new Set(), whole = false, own = whole }) {
     this.roots = roots;
     this.#mark = mark;
     this.#handles = handles && handles.size > 0 ? handles : null;
+    this.#releaseHandles = releaseHandles;
     this.#groups = new Set(roots.filter((root) => root.group).map((root) => root.pid));
     this.#allGroups = allGroups;
     this.#whole = whole;
@@ -146,6 +149,12 @@ export class Tree {
 
   has(pid) {
     return this.#members.has(pid);
+  }
+
+  release() {
+    const fn = this.#releaseHandles;
+    this.#releaseHandles = null;
+    fn?.();
   }
 
   get pids() {

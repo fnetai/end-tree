@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { SPEC, childEnv, endChildren, follow, newMark, startIn } from '../src/index.js';
 import { readTable } from '../src/machine.js';
+import { closeAllPipes, holdHandlesFor, prunePipes } from '../src/pipes.js';
 
 const IS_MAC = process.platform === 'darwin';
 const END_TREE_ENTRY = path.resolve(import.meta.dir, '../src/index.js');
@@ -561,4 +562,62 @@ describe('startIn cross-platform behavior', () => {
       })
     ).toThrow('xplat-spawn-boom');
   });
+});
+
+describe.skipIf(!IS_MAC)('pipe handle reuse prevention while a tree is ending', () => {
+  test('held pipe entries stay open across prunePipes and closeAllPipes until release', async () => {
+    const shared = globalThis[Symbol.for('@fnet/ending')];
+    const mark = newMark();
+    const child = startIn(mark, { stdio: ['ignore', 'ignore', 'ignore'] }, (o) => spawn('sh', ['-c', 'exit 0'], o));
+    const held = holdHandlesFor(shared, mark);
+    expect(held.handles.size).toBe(1);
+    const [handle] = held.handles;
+    await waitExit(child);
+    prunePipes(shared);
+    expect([...shared.pipes].some((e) => e.handle === handle)).toBe(true);
+    closeAllPipes(shared);
+    expect([...shared.pipes].some((e) => e.handle === handle)).toBe(true);
+    held.release();
+    held.release(); // idempotent
+    expect([...shared.pipes].some((e) => e.handle === handle)).toBe(false);
+  });
+
+  test('ending one run never kills a SIP-hidden orphan of another run via reused pipe handle', async () => {
+    const baseFds = openFdCount();
+    const lost = [];
+    const orphans = [];
+    try {
+      for (let i = 0; i < 60; i++) {
+        const markA = newMark();
+        const childA = startIn(markA, { stdio: ['ignore', 'ignore', 'ignore'] }, (o) =>
+          spawn('/bin/sh', ['-c', 'exit 0'], o)
+        );
+        follow(childA, { mark: markA });
+        // Start ending run A WITHOUT awaiting so its tree holds markA's pipe handle across run B's spawn.
+        const endA = endChildren([childA], { mark: markA });
+        await waitExit(childA);
+
+        const markB = newMark();
+        const childB = startIn(markB, { stdio: ['ignore', 'pipe', 'ignore'] }, (o) =>
+          spawn('/bin/sh', ['-c', '/bin/sleep 30 & echo $!'], o)
+        );
+        const orphanPid = Number(await waitLine(childB.stdout));
+        orphans.push({ markB, orphanPid });
+        await waitExit(childB);
+        await waitOrphan(orphanPid);
+        await endA;
+
+        if (!isAlive(orphanPid)) lost.push(i);
+        await endChildren([], { mark: markB });
+        killSafe(orphanPid);
+      }
+      expect(lost).toEqual([]);
+      // Wait briefly for kernel to observe closed read ends and prune cleanly.
+      await sleepMs(100);
+      prunePipes(globalThis[Symbol.for('@fnet/ending')]);
+      expect(openFdCount()).toBeLessThanOrEqual(baseFds + 2);
+    } finally {
+      for (const { orphanPid } of orphans) killSafe(orphanPid);
+    }
+  }, 60_000);
 });
