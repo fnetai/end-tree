@@ -58,10 +58,11 @@ function allocateChildFd(inherited, baseStdio) {
   return fd;
 }
 
-/** Close and remove every tracked pipe whose read end is no longer held by any process. */
+/** Close and remove every unheld tracked pipe whose read end is no longer held by any process. */
 export function prunePipes(shared) {
   if (!hasPipeSupport() || !shared.pipes || shared.pipes.size === 0) return;
   for (const entry of [...shared.pipes]) {
+    if ((entry.held ?? 0) > 0) continue;
     if (!unitPipeHasReader(entry)) {
       closeUnitPipe(entry);
       shared.pipes.delete(entry);
@@ -84,11 +85,45 @@ export function handlesFor(shared, step, whole = false) {
   return out;
 }
 
-/** Close all tracked pipes unconditionally and clear the book. */
+/**
+ * Return the set of live pipe handles belonging to `step` (or all handles when `whole`),
+ * incrementing each matched entry's `held` count so `prunePipes` and `closeAllPipes` keep
+ * its write end open (preventing macOS kernel handle reuse) until the idempotent `release()`
+ * function is called.
+ */
+export function holdHandlesFor(shared, step, whole = false) {
+  const handles = new Set();
+  const taken = [];
+  if (hasPipeSupport() && shared.pipes && shared.pipes.size > 0 && (whole || step)) {
+    for (const entry of shared.pipes) {
+      if (whole || entry.marks.has(step)) {
+        entry.held = (entry.held ?? 0) + 1;
+        handles.add(entry.handle);
+        taken.push(entry);
+      }
+    }
+  }
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    if (taken.length === 0) return;
+    for (const entry of taken) {
+      entry.held = Math.max(0, (entry.held ?? 1) - 1);
+    }
+    prunePipes(shared);
+  };
+  return { handles, release };
+}
+
+/** Close all unheld tracked pipes and remove them from the book. */
 export function closeAllPipes(shared) {
   if (!shared.pipes || shared.pipes.size === 0) return;
-  for (const entry of shared.pipes) closeUnitPipe(entry);
-  shared.pipes.clear();
+  for (const entry of [...shared.pipes]) {
+    if ((entry.held ?? 0) > 0) continue;
+    closeUnitPipe(entry);
+    shared.pipes.delete(entry);
+  }
 }
 
 /**
@@ -140,6 +175,7 @@ export function startWithPipe(shared, { step, programMark, marksFn, options = {}
           wfd: pipe.wfd,
           rfd: -1,
           marks: new Set([programMark, ...stepList(step)]),
+          held: 0,
         };
         shared.pipes.add(entry);
         // Never attach an 'error' listener so unhandled spawn errors still surface normally.

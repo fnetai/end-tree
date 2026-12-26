@@ -151,6 +151,7 @@ export async function endTree(tree, options) {
     }
   } finally {
     endings.delete(tree);
+    tree.release?.();
   }
 }
 
@@ -161,14 +162,18 @@ function block(ms) {
 
 /** The same in the moment in which the program is leaving (`process.exit`): returns when nothing of it is left. */
 export function endTreeNow(tree, options) {
-  if (process.platform === 'win32') {
-    endOnWindowsNow(tree.roots, { whole: options?.whole === true, mark: options?.mark ?? null });
-    return;
-  }
-  const all = steps(tree, options);
-  for (let step = all.next(); !step.done;) {
-    const what = step.value;
-    if (what !== TABLE) block(what);
-    step = all.next(what === TABLE ? readTable() : undefined);
+  try {
+    if (process.platform === 'win32') {
+      endOnWindowsNow(tree.roots, { whole: options?.whole === true, mark: options?.mark ?? null });
+      return;
+    }
+    const all = steps(tree, options);
+    for (let step = all.next(); !step.done;) {
+      const what = step.value;
+      if (what !== TABLE) block(what);
+      step = all.next(what === TABLE ? readTable() : undefined);
+    }
+  } finally {
+    tree.release?.();
   }
 }

@@ -5,7 +5,7 @@
 import { SPEC } from './constants.js';
 import { GRACE, endTree, endTreeNow, endings } from './end-trees.js';
 import { currentWindowsFiletime, followOnWindows, hasLiveWindowsJobs, ignores, isForeground, knowsOrigins, readTable, releaseOnWindows, startOf } from './machine.js';
-import { closeAllPipes, handlesFor, prunePipes, startWithPipe } from './pipes.js';
+import { closeAllPipes, handlesFor, holdHandlesFor, prunePipes, startWithPipe } from './pipes.js';
 import { Tree } from './tree.js';
 
 const builtin = (name) => process.getBuiltinModule(`node:${name}`);
@@ -43,7 +43,7 @@ shared.maxGrace ??= SPEC.GRACE;
 shared.rootArmed ??= false;
 shared.rootLeaves ??= false;
 shared.exiting ??= false;
-shared.pipes ??= new Set(); // { handle, wfd, rfd: -1, marks: Set<string> }
+shared.pipes ??= new Set(); // { handle, wfd, rfd: -1, marks: Set<string>, held }
 
 const managers = new Set();
 const running = new Map(); // child process -> { grace, mark, blind, root, seen, starts }
@@ -166,15 +166,19 @@ const hasEnded = (child) => (child.exitCode ?? child.signalCode ?? null) !== nul
 
 /** What a tree has to know about a command. */
 const rootOf = (child, group = false) => ({ pid: child.pid, started: hasEnded(child) ? null : startOf(child.pid), group, get ended() { return hasEnded(child); } });
-const treeOf = (children, { starts: before = [], mark: one = null, others = [], whole = false, own = whole } = {}) => new Tree({
-  roots: [...children.map((child) => running.get(child)?.root ?? rootOf(child)), ...others],
-  starts: [...before, ...children.flatMap((child) => [...(running.get(child)?.seen?.starts ?? [])])],
-  mark: one,
-  handles: handlesFor(shared, one, whole),
-  allGroups: shared.groups,
-  whole,
-  own,
-});
+const treeOf = (children, { starts: before = [], mark: one = null, others = [], whole = false, own = whole, hold = false } = {}) => {
+  const held = hold ? holdHandlesFor(shared, one, whole) : null;
+  return new Tree({
+    roots: [...children.map((child) => running.get(child)?.root ?? rootOf(child)), ...others],
+    starts: [...before, ...children.flatMap((child) => [...(running.get(child)?.seen?.starts ?? [])])],
+    mark: one,
+    handles: held ? held.handles : handlesFor(shared, one, whole),
+    releaseHandles: held ? held.release : null,
+    allGroups: shared.groups,
+    whole,
+    own,
+  });
+};
 const graceOf = (children) => (children.length > 0 ? Math.max(...children.map((child) => running.get(child).grace)) : lastGrace);
 const blind = (children) => () => children.forEach((child) => running.get(child)?.blind?.());
 
@@ -187,7 +191,7 @@ async function endAll({ heard, signalled, signalName = null }) {
     return isSignalExit(exitCode, signalCode);
   };
   const whole = leaving && isProgram();
-  await endTree(treeOf(children, { starts: shared.starts, mark: mark(), whole }), { grace: graceOf(children), heard, told: shared.told, signalled, signalName, endedBySignal, speakers, hurry: shared.hurry, blind: blind(children), whole });
+  await endTree(treeOf(children, { starts: shared.starts, mark: mark(), whole, hold: true }), { grace: graceOf(children), heard, told: shared.told, signalled, signalName, endedBySignal, speakers, hurry: shared.hurry, blind: blind(children), whole });
   // removeAllListeners() above strips exit listeners too; clean up running, seen/starts, and ownChildren
   // the same way endChildren() does so a staying program (leaves: false) releases signal listeners.
   for (const child of children) {
@@ -504,14 +508,14 @@ function nobodyIsLeft({ own = isProgram() } = {}) {
   return true;
 }
 
-const wholeTree = (others = [], own = isProgram()) => treeOf([...running.keys()], { starts: shared.starts, mark: mark(), others, whole: isProgram(), own });
+const wholeTree = (others = [], own = isProgram(), hold = false) => treeOf([...running.keys()], { starts: shared.starts, mark: mark(), others, whole: isProgram(), own, hold });
 
 /** `process.exit`: nothing can be waited for by a promise, so the program blocks until it is done. */
 function onExit() {
   if (done) return;
   try {
     const children = [...running.keys()];
-    const tree = wholeTree([...endings].flatMap((one) => one.roots));
+    const tree = wholeTree([...endings].flatMap((one) => one.roots), isProgram(), true);
     // Its time began with the signal, if there was one.
     const grace = first === null ? graceOf(children) : Math.max(0, graceOf(children) - (Date.now() - since));
     endTreeNow(tree, { grace, told: shared.told, speakers, blind: blind(children), whole: isProgram() });
@@ -606,7 +610,7 @@ export async function endChildren(children, { grace = GRACE, mark: step = null, 
   if (silent) for (const child of children) child.removeAllListeners();
   watchExit();
   listen();
-  const ended = endTree(treeOf(children, { mark: step, starts: [...starts] }), { grace, mark: step, told: shared.told, speakers, hurry: shared.hurry, blind: blind(children) });
+  const ended = endTree(treeOf(children, { mark: step, starts: [...starts], hold: true }), { grace, mark: step, told: shared.told, speakers, hurry: shared.hurry, blind: blind(children) });
   // Told to end meanwhile, the program waits for these as well: their shells may be gone, and only this end
   // knows what was below them.
   const kept = ended.catch(() => {});

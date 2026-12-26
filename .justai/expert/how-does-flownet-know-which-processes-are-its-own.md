@@ -82,7 +82,7 @@ hidden. All three ways are closed.
 
 For this case a command that is started with `startIn(step, options, spawnFn)` (since 0.4.0) gets a second
 form of the mark: the read end of a pipe. Everything below the command inherits it, and nobody else can have
-it. macOS tells which descriptors a process has open, for system programs too, so whoever holds this pipe is
+its handle while the pipe stays open. macOS tells which descriptors a process has open, for system programs too, so whoever holds this pipe is
 ours. It is looked up only for a process that has lost its parent and its origin, hides its environment, and is
 in the group of the run or in one made for a command.
 
@@ -105,8 +105,10 @@ a program need not care: `exec 3>&1` in a script simply replaces it. A Flownet p
 on what it got, but only after it has asked the system whether its descriptor really is that pipe; a wrong or old
 value is dropped. That way the outer program still knows what an inner one left behind after `kill -9`.
 
-Our own end stays open until no process holds the other one. As long as it is open the system cannot give the
-handle to another pipe. On Linux and Windows there is neither the descriptor nor the variable.
+Our own end stays open until no process holds the other one and no ending tree still holds its handle
+(since 0.4.1; before, closing the write end while a tree was still ending could let macOS hand the same
+handle to the next pipe). As long as it is open the system cannot give the handle to another pipe. On
+Linux and Windows there is neither the descriptor nor the variable.
 
 ## No `ps`
 
